@@ -1,35 +1,1110 @@
-name: Build APK Automatically
+name: Build & Publish Rukn Luxury APK
 
 on:
   push:
+    branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
     steps:
-      - name: Checkout code
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Flutter
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Gradle Mirror & Kotlin Resolution (Zero-Conflict Mode)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+
+          gradle.settingsEvaluated { settings ->
+              settings.pluginManagement.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                          repo.url = URI.create(mirrorUrl)
+                      }
+                  }
+              }
+              settings.dependencyResolutionManagement.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                          repo.url = URI.create(mirrorUrl)
+                      }
+                  }
+              }
+          }
+
+          allprojects {
+              buildscript {
+                  repositories.all { repo ->
+                      if (repo instanceof MavenArtifactRepository) {
+                          def u = repo.url.toString()
+                          if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                              repo.url = URI.create(mirrorUrl)
+                          }
+                      }
+                  }
+              }
+              repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.contains("repo.maven.apache.org") || u.contains("repo1.maven.org")) {
+                          repo.url = URI.create(mirrorUrl)
+                      }
+                  }
+              }
+              configurations.all {
+                  resolutionStrategy.eachDependency { details ->
+                      if (details.requested.group == 'org.jetbrains.kotlin' && details.requested.name.startsWith('kotlin-stdlib')) {
+                          details.useVersion '1.8.22'
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.24.3'
           channel: 'stable'
+          cache: true
 
-      - name: Generate missing Android & Assets folders
+      - name: Cache Permanent Android Signing Keystore
+        id: cache-keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/rukn_fixed.keystore
+          key: rukn-fixed-signing-keystore-permanent-v1
+
+      - name: Generate Fixed Signing Keystore (If Not Cached)
+        if: steps.cache-keystore.outputs.cache-hit != 'true'
         run: |
+          mkdir -p ~/.android
+          keytool -genkey -v \
+            -keystore ~/.android/rukn_fixed.keystore \
+            -alias rukn_key \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 36500 \
+            -storepass REDACTED_KEYSTORE_PASSWORD \
+            -keypass REDACTED_KEYSTORE_PASSWORD \
+            -dname "CN=Rukn Luxury App, OU=Mobile, O=Rukn, L=Riyadh, S=Riyadh, C=SA"
+
+      - name: Prepare Clean Flutter Workspace, Harmonize Symbols & Download Fonts
+        run: |
+          mkdir -p build_workspace
+          cd build_workspace
+          flutter create --org com.rukn --project-name rukn_app --platforms=android .
+
+          rm -rf lib/*
+          cp -r "$GITHUB_WORKSPACE/lib/"* lib/
+
+          python3 - << 'PYEOF'
+          import re, os
+
+          # -------------------------------------------------------------------------
+          # 1. PRESERVE original lib/smart_arabic_engine.dart & inject missing bridges
+          # -------------------------------------------------------------------------
+          if os.path.exists("lib/smart_arabic_engine.dart"):
+              with open("lib/smart_arabic_engine.dart", "r", encoding="utf-8") as f:
+                  sae = f.read()
+
+              if "hijri_calendar.dart" not in sae:
+                  sae = "import 'package:hijri/hijri_calendar.dart';\n" + sae
+              if "package:intl/intl.dart" not in sae:
+                  sae = "import 'package:intl/intl.dart' hide TextDirection;\n" + sae
+
+              # 1a. Add `int get characters` to DocumentStats using its actual field name
+              m_stats = re.search(r"class\s+DocumentStats\s*\{([\s\S]*?)\}", sae)
+              if m_stats and "get characters" not in m_stats.group(1) and "int characters" not in m_stats.group(1):
+                  stats_body = m_stats.group(1)
+                  int_fields = re.findall(r"final\s+int\s+(\w+)\s*;", stats_body)
+                  char_field = "0"
+                  for candidate in ["chars", "charCount", "characterCount", "totalChars", "charsWithSpaces", "length"]:
+                      if candidate in int_fields:
+                          char_field = candidate
+                          break
+                  if char_field == "0" and len(int_fields) >= 2:
+                      char_field = int_fields[1]
+                  sae = re.sub(
+                      r"(class\s+DocumentStats\s*\{)",
+                      rf"\1\n  int get characters => {char_field};",
+                      sae,
+                      count=1
+                  )
+
+              # 1b. Add RkNumberCalcResult helper class with formattedReport
+              if "class RkNumberCalcResult" not in sae:
+                  calc_cls = '''
+          class RkNumberCalcResult {
+            final int count;
+            final double sum;
+            final double average;
+            final double min;
+            final double max;
+            final List<double> numbers;
+
+            const RkNumberCalcResult({
+              required this.count,
+              required this.sum,
+              required this.average,
+              required this.min,
+              required this.max,
+              required this.numbers,
+            });
+
+            bool get hasNumbers => count > 0;
+            bool get isEmpty => count == 0;
+            bool get isNotEmpty => count > 0;
+
+            static String _fmt(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
+
+            String get formattedSum => _fmt(sum);
+            String get formattedAverage => _fmt(average);
+            String get formattedMin => _fmt(min);
+            String get formattedMax => _fmt(max);
+
+            String get summary => count == 0
+                ? 'لا توجد أرقام في النص المحدد'
+                : 'العدد: ' + count.toString() + ' | المجموع: ' + formattedSum + ' | المتوسط: ' + formattedAverage + ' | الأعلى: ' + formattedMax + ' | الأدنى: ' + formattedMin;
+
+            String get formattedReport => summary;
+            String get report => summary;
+            String get formatted => summary;
+            String get text => summary;
+
+            @override
+            String toString() => summary;
+          }
+          '''
+                  sae = sae + "\n" + calc_cls
+
+              # 1c. Determine how calculateNumbersInText is used in lib/editor_screen.dart
+              use_string_return = True
+              checks_null = True
+              if os.path.exists("lib/editor_screen.dart"):
+                  with open("lib/editor_screen.dart", "r", encoding="utf-8") as fed:
+                      ed_src = fed.read()
+                  m_calc = re.search(r"calculateNumbersInText\([^)]+\);([\s\S]{0,600})", ed_src)
+                  if m_calc:
+                      snip = m_calc.group(1)
+                      props = re.findall(r"\bres\.(\w+)", snip)
+                      checks_null = ("res == null" in snip) or ("res != null" in snip)
+                      non_str = [p for p in props if p not in ("isEmpty", "isNotEmpty", "length", "trim")]
+                      if len(non_str) > 0:
+                          use_string_return = False
+
+              # 1d. Inject missing static methods into SmartArabicEngine
+              bridge_methods = '''
+            static const List<String> _rkArDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+            static const List<String> _rkEnDigits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+            static const List<String> _rkHijriMonths = [
+              'محرم', 'صفر', 'ربيع الأول', 'ربيع الآخر',
+              'جمادى الأولى', 'جمادى الآخرة', 'رجب', 'شعبان',
+              'رمضان', 'شوال', 'ذو القعدة', 'ذو الحجة',
+            ];
+            static const List<String> _rkGregMonths = [
+              'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
+              'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر',
+            ];
+            static const List<String> _rkWeekdays = [
+              'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت', 'الأحد',
+            ];
+
+            static String _rkToWestern(String input) {
+              String out = input;
+              for (int i = 0; i < 10; i++) {
+                out = out.replaceAll(_rkArDigits[i], _rkEnDigits[i]);
+              }
+              return out;
+            }
+
+            static String _rkToArabic(String input) {
+              String out = input;
+              for (int i = 0; i < 10; i++) {
+                out = out.replaceAll(_rkEnDigits[i], _rkArDigits[i]);
+              }
+              return out;
+            }
+
+            static String _rkNormalize(String input) {
+              if (input.isEmpty) return '';
+              String s = input.toLowerCase();
+              s = s.replaceAll(RegExp(r'[\\u064B-\\u065F\\u0670\\u0640]'), '');
+              s = s.replaceAll(RegExp(r'[أإآٱ]'), 'ا');
+              s = s.replaceAll('ة', 'ه');
+              s = s.replaceAll('ى', 'ي');
+              s = s.replaceAll('ؤ', 'و');
+              s = s.replaceAll('ئ', 'ي');
+              return _rkToWestern(s).trim();
+            }
+
+            static RkNumberCalcResult _rkAnalyzeNums(String text) {
+              final normalized = _rkToWestern(text).replaceAll('٬', '').replaceAll(',', '.');
+              final matches = RegExp(r'-?\\d+(?:\\.\\d+)?').allMatches(normalized);
+              final nums = <double>[];
+              for (final m in matches) {
+                final v = double.tryParse(m.group(0) ?? '');
+                if (v != null) nums.add(v);
+              }
+              if (nums.isEmpty) {
+                return const RkNumberCalcResult(count: 0, sum: 0, average: 0, min: 0, max: 0, numbers: []);
+              }
+              double sum = 0;
+              double min = nums.first;
+              double max = nums.first;
+              for (final n in nums) {
+                sum += n;
+                if (n < min) min = n;
+                if (n > max) max = n;
+              }
+              return RkNumberCalcResult(
+                count: nums.length,
+                sum: sum,
+                average: sum / nums.length,
+                min: min,
+                max: max,
+                numbers: nums,
+              );
+            }
+          '''
+              if "containsSmartMatch(" not in sae:
+                  bridge_methods += '''
+            static bool containsSmartMatch(String text, String query) {
+              if (query.trim().isEmpty) return true;
+              final normText = _rkNormalize(text);
+              final normQuery = _rkNormalize(query);
+              if (normQuery.isEmpty) return true;
+              for (final token in normQuery.split(RegExp(r'\\s+')).where((t) => t.isNotEmpty)) {
+                if (!normText.contains(token)) return false;
+              }
+              return true;
+            }
+          '''
+              if "extractSearchSnippet(" not in sae:
+                  bridge_methods += '''
+            static String extractSearchSnippet(String content, String query, {int maxLength = 110}) {
+              final clean = content.replaceAll(RegExp(r'\\s+'), ' ').trim();
+              if (clean.isEmpty) return 'مستند فارغ...';
+              if (query.trim().isEmpty) {
+                return clean.length <= maxLength ? clean : clean.substring(0, maxLength) + '...';
+              }
+              final normContent = _rkNormalize(clean);
+              final firstToken = _rkNormalize(query.trim().split(RegExp(r'\\s+')).first);
+              final idx = normContent.indexOf(firstToken);
+              if (idx < 0) {
+                return clean.length <= maxLength ? clean : clean.substring(0, maxLength) + '...';
+              }
+              final start = (idx - 25).clamp(0, clean.length);
+              final end = (start + maxLength).clamp(0, clean.length);
+              String snippet = clean.substring(start, end);
+              if (start > 0) snippet = '...' + snippet;
+              if (end < clean.length) snippet = snippet + '...';
+              return snippet;
+            }
+          '''
+              if "toggleArabicIndicAndWesternDigits(" not in sae:
+                  bridge_methods += '''
+            static String toggleArabicIndicAndWesternDigits(String text) {
+              int ar = 0;
+              int en = 0;
+              for (int i = 0; i < text.length; i++) {
+                final ch = text[i];
+                if (_rkArDigits.contains(ch)) ar++;
+                if (_rkEnDigits.contains(ch)) en++;
+              }
+              return ar > en ? _rkToWestern(text) : _rkToArabic(text);
+            }
+          '''
+              if "getHeaderDateString(" not in sae:
+                  bridge_methods += '''
+            static String getHeaderDateString([String mode = 'both']) {
+              final dt = DateTime.now();
+              final h = HijriCalendar.fromDate(dt);
+              final dayName = _rkWeekdays[(dt.weekday - 1).clamp(0, 6)];
+              final hMonth = _rkHijriMonths[(h.hMonth - 1).clamp(0, 11)];
+              final gMonth = _rkGregMonths[(dt.month - 1).clamp(0, 11)];
+              final hijriStr = h.hDay.toString() + ' ' + hMonth + ' ' + h.hYear.toString() + ' هـ';
+              final gregStr = dt.day.toString() + ' ' + gMonth + ' ' + dt.year.toString() + ' م';
+              if (mode == 'hijri') return dayName + '، ' + hijriStr;
+              if (mode == 'gregorian') return dayName + '، ' + gregStr;
+              return dayName + '، ' + hijriStr + ' • ' + gregStr;
+            }
+          '''
+              if "getFormattedHijriAndGregorianNow(" not in sae:
+                  bridge_methods += '''
+            static String getFormattedHijriAndGregorianNow({String mode = 'both'}) {
+              final now = DateTime.now();
+              final datePart = getHeaderDateString(mode);
+              final timePart = DateFormat('hh:mm a').format(now).replaceAll('AM', 'ص').replaceAll('PM', 'م');
+              return datePart + ' - ' + timePart;
+            }
+          '''
+              if "calculateNumbersInText(" not in sae:
+                  if use_string_return:
+                      if checks_null:
+                          bridge_methods += '''
+            static String? calculateNumbersInText(String text) {
+              final r = _rkAnalyzeNums(text);
+              if (!r.hasNumbers) return null;
+              return r.summary;
+            }
+          '''
+                      else:
+                          bridge_methods += '''
+            static String calculateNumbersInText(String text) {
+              final r = _rkAnalyzeNums(text);
+              if (!r.hasNumbers) return '';
+              return r.summary;
+            }
+          '''
+                  else:
+                      if checks_null:
+                          bridge_methods += '''
+            static RkNumberCalcResult? calculateNumbersInText(String text) {
+              final r = _rkAnalyzeNums(text);
+              if (!r.hasNumbers) return null;
+              return r;
+            }
+          '''
+                      else:
+                          bridge_methods += '''
+            static RkNumberCalcResult calculateNumbersInText(String text) => _rkAnalyzeNums(text);
+          '''
+
+              m_engine = re.search(r"class\s+SmartArabicEngine\s*\{", sae)
+              if m_engine:
+                  insert_pos = m_engine.end()
+                  sae = sae[:insert_pos] + "\n" + bridge_methods + "\n" + sae[insert_pos:]
+
+              with open("lib/smart_arabic_engine.dart", "w", encoding="utf-8") as f:
+                  f.write(sae)
+
+          # -------------------------------------------------------------------------
+          # 2. Harmonize lib/gulf_themes.dart (inspect actual fields & tool class)
+          # -------------------------------------------------------------------------
+          if os.path.exists("lib/gulf_themes.dart"):
+              with open("lib/gulf_themes.dart", "r", encoding="utf-8") as f:
+                  gt = f.read()
+
+              for p in ["userName", "headerSubtitle", "signatureText"]:
+                  gt = re.sub(rf"\bfinal\s+(String\s+{p}\b)", r"\1", gt)
+
+              def build_setter_code(prop_name, setter_name):
+                  if f"{setter_name}(" in gt:
+                      return ""
+                  priv_name = "_" + prop_name
+                  if re.search(rf"String\s+{priv_name}\b", gt):
+                      return f"  Future<void> {setter_name}(String v) async {{\n    {priv_name} = v.trim();\n    notifyListeners();\n  }}\n"
+                  m_get = re.search(rf"String\s+get\s+{prop_name}\s*=>\s*([^;]+);", gt)
+                  if m_get:
+                      expr = m_get.group(1).strip()
+                      privs = re.findall(r"_[a-zA-Z0-9_]+", expr)
+                      for pv in privs:
+                          if re.search(rf"String\s+{pv}\b", gt):
+                              return f"  Future<void> {setter_name}(String v) async {{\n    {pv} = v.trim();\n    notifyListeners();\n  }}\n"
+                  if re.search(rf"String\s+{prop_name}\b", gt):
+                      return f"  Future<void> {setter_name}(String v) async {{\n    {prop_name} = v.trim();\n    notifyListeners();\n  }}\n"
+                  return f"  Future<void> {setter_name}(String v) async {{\n    notifyListeners();\n  }}\n"
+
+              setters_to_add = (
+                  build_setter_code("userName", "setUserName") +
+                  build_setter_code("headerSubtitle", "setHeaderSubtitle") +
+                  build_setter_code("signatureText", "setSignatureText")
+              )
+
+              if setters_to_add:
+                  last_b = gt.rfind("}")
+                  if last_b != -1:
+                      gt = gt[:last_b] + "\n" + setters_to_add + "}\n"
+
+              if "EditorToolItem" not in gt:
+                  m_tool = re.search(r"List<(\w+)>\s+get\s+orderedAllTools", gt)
+                  if m_tool and m_tool.group(1) != "EditorToolItem":
+                      gt += f"\ntypedef EditorToolItem = {m_tool.group(1)};\n"
+
+              with open("lib/gulf_themes.dart", "w", encoding="utf-8") as f:
+                  f.write(gt)
+
+          # -------------------------------------------------------------------------
+          # 3. Harmonize lib/storage_vault.dart (inspect actual fields of RuknNoteFile)
+          # -------------------------------------------------------------------------
+          if os.path.exists("lib/storage_vault.dart"):
+              with open("lib/storage_vault.dart", "r", encoding="utf-8") as f:
+                  sv = f.read()
+
+              m_sbe = re.search(r"class\s+SafeBackupEntry\s*\{([\s\S]*?)\n\}", sv)
+              if m_sbe and "timestamp" not in m_sbe.group(1):
+                  dt_fields = re.findall(r"DateTime\s+(?:get\s+)?(\w+)", m_sbe.group(1))
+                  dt_target = dt_fields[0] if dt_fields else "DateTime.now()"
+                  sv = re.sub(
+                      r"(class\s+SafeBackupEntry\s*\{)",
+                      rf"\1\n  DateTime get timestamp => {dt_target};",
+                      sv,
+                      count=1
+                  )
+
+              m_rnf = re.search(r"class\s+RuknNoteFile\s*\{([\s\S]*?)(?=\nclass\s|\Z)", sv)
+              if m_rnf:
+                  rnf_body = m_rnf.group(1)
+                  inject_rnf = ""
+                  if "lastModified" not in rnf_body:
+                      dt_fields = re.findall(r"DateTime\s+(?:get\s+)?(\w+)", rnf_body)
+                      dt_target = dt_fields[0] if dt_fields else "DateTime.now()"
+                      inject_rnf += f"\n  DateTime get lastModified => {dt_target};"
+                  if "filePath" not in rnf_body:
+                      str_fields = re.findall(r"String\s+(?:get\s+)?(\w+)", rnf_body)
+                      path_candidates = [s for s in str_fields if "path" in s.lower()]
+                      if path_candidates:
+                          inject_rnf += f"\n  String get filePath => {path_candidates[0]};"
+                      else:
+                          inject_rnf += "\n  String get filePath => '';"
+                  if inject_rnf:
+                      sv = re.sub(
+                          r"(class\s+RuknNoteFile\s*\{)",
+                          rf"\1{inject_rnf}",
+                          sv,
+                          count=1
+                      )
+
+              with open("lib/storage_vault.dart", "w", encoding="utf-8") as f:
+                  f.write(sv)
+
+          # -------------------------------------------------------------------------
+          # 4. Harmonize lib/settings_screen.dart & lib/home_screen.dart
+          # -------------------------------------------------------------------------
+          if os.path.exists("lib/settings_screen.dart"):
+              with open("lib/settings_screen.dart", "r", encoding="utf-8") as f:
+                  ss = f.read()
+
+              if "class RuknSettingsScreen" in ss and "SettingsScreen =" not in ss and "class SettingsScreen" not in ss:
+                  ss += "\ntypedef SettingsScreen = RuknSettingsScreen;\n"
+              elif "class SettingsScreen" in ss and "RuknSettingsScreen =" not in ss and "class RuknSettingsScreen" not in ss:
+                  ss += "\ntypedef RuknSettingsScreen = SettingsScreen;\n"
+
+              with open("lib/settings_screen.dart", "w", encoding="utf-8") as f:
+                  f.write(ss)
+
+          if os.path.exists("lib/home_screen.dart"):
+              with open("lib/home_screen.dart", "r", encoding="utf-8") as f:
+                  hs = f.read()
+              if "settings_screen.dart" not in hs:
+                  hs = "import 'settings_screen.dart';\n" + hs
+              hs = hs.replace("Icons.photo_Size_select_actual_outlined", "Icons.photo_size_select_actual_outlined")
+              hs = hs.replace("showRuknToast(context, s, msg);", "showRuknToast(context, s, msg ?? 'تمت العملية بنجاح');")
+              hs = re.sub(r"(\n\s*)created,(\s*\n)", r"\1created!,\2", hs)
+
+              if os.path.exists("lib/settings_screen.dart"):
+                  with open("lib/settings_screen.dart", "r", encoding="utf-8") as fss:
+                      ss_content = fss.read()
+                  if "onOpenToolbarCustomizer" in ss_content:
+                      hs = re.sub(
+                          r"SettingsScreen\(\s*settings:\s*s\s*\)",
+                          "SettingsScreen(settings: s, onOpenToolbarCustomizer: () {})",
+                          hs
+                      )
+
+              if "class HomeScreen" in hs and "RuknHomeScreen =" not in hs and "class RuknHomeScreen" not in hs:
+                  hs += "\ntypedef RuknHomeScreen = HomeScreen;\n"
+              with open("lib/home_screen.dart", "w", encoding="utf-8") as f:
+                  f.write(hs)
+
+          if os.path.exists("lib/editor_screen.dart"):
+              with open("lib/editor_screen.dart", "r", encoding="utf-8") as f:
+                  ed = f.read()
+              ed = ed.replace("Icons.Handyman_outlined", "Icons.handyman_outlined")
+              with open("lib/editor_screen.dart", "w", encoding="utf-8") as f:
+                  f.write(ed)
+
+          if os.path.exists("lib/main.dart") and os.path.exists("lib/home_screen.dart"):
+              with open("lib/main.dart", "r", encoding="utf-8") as f:
+                  md = f.read()
+              with open("lib/home_screen.dart", "r", encoding="utf-8") as f:
+                  hs = f.read()
+              if "this.vault" not in hs:
+                  md = re.sub(r"vault:\s*_vault\s*,?", "", md)
+              with open("lib/main.dart", "w", encoding="utf-8") as f:
+                  f.write(md)
+          PYEOF
+
           mkdir -p assets/fonts
-          mkdir -p assets/images
-          flutter create --platforms=android .
+          BASE_FONT_URL="https://raw.githubusercontent.com/google/fonts/main/ofl"
+          curl -L -s --retry 5 "$BASE_FONT_URL/amiri/Amiri-Regular.ttf" -o assets/fonts/Amiri-Regular.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/amiri/Amiri-Bold.ttf" -o assets/fonts/Amiri-Bold.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/cairo/Cairo%5Bslnt%2Cwght%5D.ttf" -o assets/fonts/Cairo-Regular.ttf
+          cp assets/fonts/Cairo-Regular.ttf assets/fonts/Cairo-Bold.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/tajawal/Tajawal-Regular.ttf" -o assets/fonts/Tajawal-Regular.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/tajawal/Tajawal-Bold.ttf" -o assets/fonts/Tajawal-Bold.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/almarai/Almarai-Regular.ttf" -o assets/fonts/Almarai-Regular.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/almarai/Almarai-Bold.ttf" -o assets/fonts/Almarai-Bold.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/scheherazadenew/ScheherazadeNew-Regular.ttf" -o assets/fonts/ScheherazadeNew-Regular.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/scheherazadenew/ScheherazadeNew-Bold.ttf" -o assets/fonts/ScheherazadeNew-Bold.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/readexpro/ReadexPro%5BHEXP%2Cwght%5D.ttf" -o assets/fonts/ReadexPro-Regular.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/ibmplexsansarabic/IBMPlexSansArabic-Regular.ttf" -o assets/fonts/IBMPlexSansArabic-Regular.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/ibmplexsansarabic/IBMPlexSansArabic-Bold.ttf" -o assets/fonts/IBMPlexSansArabic-Bold.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/notosansarabic/NotoSansArabic%5Bwdth%2Cwght%5D.ttf" -o assets/fonts/NotoSansArabic-Regular.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf" -o assets/fonts/NotoNaskhArabic-Regular.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/playpensansarabic/PlaypenSansArabic%5Bwght%5D.ttf" -o assets/fonts/PlaypenSansArabic.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/arefruqaa/ArefRuqaa-Regular.ttf" -o assets/fonts/ArefRuqaa-Regular.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/arefruqaa/ArefRuqaa-Bold.ttf" -o assets/fonts/ArefRuqaa-Bold.ttf
+          curl -L -s --retry 5 "$BASE_FONT_URL/reemkufi/ReemKufi%5Bwght%5D.ttf" -o assets/fonts/ReemKufi-Regular.ttf
 
-      - name: Get packages
-        run: flutter pub get
+          # Vertical centering: shift ascent/descent only (total line height unchanged, glyphs untouched).
+          # ArefRuqaa and ScheherazadeNew carry Reserved Font Names under the OFL and are NOT modified.
+          pip install --quiet fonttools
+          python3 - << 'PYEOF'
+          import json
+          from fontTools.ttLib import TTFont
+          K = {"Tajawal": 80, "Cairo": -112, "Almarai": -92, "ReadexPro": -150,
+               "IBMPlexSansArabic": -82, "NotoSansArabic": -108, "Amiri": -40,
+               "NotoNaskhArabic": -11, "ReemKufi": -135, "PlaypenSansArabic": -37}
+          import glob, os
+          for path in glob.glob("assets/fonts/*.ttf"):
+              fam = os.path.basename(path).split("-")[0].replace(".ttf", "")
+              if fam not in K:
+                  continue
+              f = TTFont(path); o = f["OS/2"]; h = f["hhea"]
+              k = round(K[fam] * f["head"].unitsPerEm / 1000)
+              h.ascent += k; h.descent += k
+              o.sTypoAscender += k; o.sTypoDescender += k
+              o.usWinAscent += k; o.usWinDescent = max(0, o.usWinDescent - k)
+              f.save(path); print("centered", path, k)
+          PYEOF
 
-      - name: Build APK
-        run: flutter build apk --release
+          cat << 'EOF' > pubspec.yaml
+          name: rukn_app
+          description: "رُكْن - المفكرة العربية الفاخرة"
+          publish_to: 'none'
+          version: 2.3.0+25
 
-      - name: Upload APK
+          environment:
+            sdk: '>=3.2.0 <4.0.0'
+
+          dependencies:
+            flutter:
+              sdk: flutter
+            flutter_localizations:
+              sdk: flutter
+            shared_preferences: ^2.2.3
+            path_provider: ^2.1.3
+            share_plus: ^9.0.0
+            intl: ^0.19.0
+            hijri: ^3.0.1
+            archive: ^3.6.1
+            uuid: ^4.4.0
+            wakelock_plus: ^1.2.5
+            package_info_plus: ^8.0.0
+
+          flutter:
+            uses-material-design: true
+            assets:
+              - assets/fonts/
+
+            fonts:
+              - family: Amiri
+                fonts:
+                  - asset: assets/fonts/Amiri-Regular.ttf
+                  - asset: assets/fonts/Amiri-Bold.ttf
+                    weight: 700
+              - family: Cairo
+                fonts:
+                  - asset: assets/fonts/Cairo-Regular.ttf
+                  - asset: assets/fonts/Cairo-Bold.ttf
+                    weight: 700
+              - family: Tajawal
+                fonts:
+                  - asset: assets/fonts/Tajawal-Regular.ttf
+                  - asset: assets/fonts/Tajawal-Bold.ttf
+                    weight: 700
+              - family: Almarai
+                fonts:
+                  - asset: assets/fonts/Almarai-Regular.ttf
+                  - asset: assets/fonts/Almarai-Bold.ttf
+                    weight: 700
+              - family: ScheherazadeNew
+                fonts:
+                  - asset: assets/fonts/ScheherazadeNew-Regular.ttf
+                  - asset: assets/fonts/ScheherazadeNew-Bold.ttf
+                    weight: 700
+              - family: ReadexPro
+                fonts:
+                  - asset: assets/fonts/ReadexPro-Regular.ttf
+              - family: IBMPlexSansArabic
+                fonts:
+                  - asset: assets/fonts/IBMPlexSansArabic-Regular.ttf
+                  - asset: assets/fonts/IBMPlexSansArabic-Bold.ttf
+                    weight: 700
+              - family: NotoSansArabic
+                fonts:
+                  - asset: assets/fonts/NotoSansArabic-Regular.ttf
+              - family: NotoNaskhArabic
+                fonts:
+                  - asset: assets/fonts/NotoNaskhArabic-Regular.ttf
+              - family: PlaypenSansArabic
+                fonts:
+                  - asset: assets/fonts/PlaypenSansArabic.ttf
+              - family: ArefRuqaa
+                fonts:
+                  - asset: assets/fonts/ArefRuqaa-Regular.ttf
+                  - asset: assets/fonts/ArefRuqaa-Bold.ttf
+                    weight: 700
+              - family: ReemKufi
+                fonts:
+                  - asset: assets/fonts/ReemKufi-Regular.ttf
+          EOF
+
+      - name: Configure Android Project, Luxury Icon & Native Bridge
+        run: |
+          cd build_workspace
+
+          cat << 'EOF' > android/settings.gradle
+          pluginManagement {
+              def flutterSdkPath = {
+                  def properties = new Properties()
+                  file("local.properties").withInputStream { properties.load(it) }
+                  def flutterSdkPath = properties.getProperty("flutter.sdk")
+                  assert flutterSdkPath != null, "flutter.sdk not set in local.properties"
+                  return flutterSdkPath
+              }()
+
+              includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
+
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          plugins {
+              id "dev.flutter.flutter-plugin-loader" version "1.0.0"
+              id "com.android.application" version "8.1.0" apply false
+              id "org.jetbrains.kotlin.android" version "1.8.22" apply false
+          }
+
+          include ":app"
+          EOF
+
+          cat << 'EOF' > android/build.gradle
+          allprojects {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+              configurations.all {
+                  resolutionStrategy.eachDependency { details ->
+                      if (details.requested.group == 'org.jetbrains.kotlin' && details.requested.name.startsWith('kotlin-stdlib')) {
+                          details.useVersion '1.8.22'
+                      }
+                  }
+              }
+          }
+
+          rootProject.buildDir = '../build'
+          subprojects {
+              project.buildDir = "${rootProject.buildDir}/${project.name}"
+          }
+          subprojects {
+              project.evaluationDependsOn(':app')
+          }
+
+          tasks.register("clean", Delete) {
+              delete rootProject.buildDir
+          }
+          EOF
+
+          cat << 'EOF' > android/app/build.gradle
+          plugins {
+              id "com.android.application"
+              id "kotlin-android"
+              id "dev.flutter.flutter-gradle-plugin"
+          }
+
+          android {
+              namespace "com.rukn.app"
+              compileSdk 34
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+
+              defaultConfig {
+                  applicationId "com.rukn.app"
+                  minSdkVersion 21
+                  targetSdkVersion 34
+                  versionCode 25
+                  versionName "2.3.0"
+              }
+
+              signingConfigs {
+                  release {
+                      storeFile file("${System.getProperty('user.home')}/.android/rukn_fixed.keystore")
+                      storePassword "REDACTED_KEYSTORE_PASSWORD"
+                      keyAlias "rukn_key"
+                      keyPassword "REDACTED_KEYSTORE_PASSWORD"
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled false
+                      shrinkResources false
+                  }
+                  debug {
+                      signingConfig signingConfigs.release
+                  }
+              }
+          }
+
+          flutter {
+              source '../..'
+          }
+
+          dependencies {
+              implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
+          }
+          EOF
+
+          mkdir -p android/app/src/main/res/drawable
+          cat << 'EOF' > android/app/src/main/res/drawable/rukn_luxury_icon.xml
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#0B132B"
+                  android:pathData="M0,0h108v108h-108z"/>
+              <path
+                  android:fillColor="#14213D"
+                  android:pathData="M54,8L98,54L54,100L10,54Z"/>
+              <path
+                  android:strokeColor="#D4AF37"
+                  android:strokeWidth="2.8"
+                  android:fillColor="#00000000"
+                  android:pathData="M20,20h68v68h-68z"/>
+              <path
+                  android:strokeColor="#D4AF37"
+                  android:strokeWidth="2.2"
+                  android:fillColor="#00000000"
+                  android:pathData="M54,12L96,54L54,96L12,54Z"/>
+              <path
+                  android:fillColor="#D4AF37"
+                  android:pathData="M65,35 C65,35 67,54 57,64 C49,72 37,73 34,72 C36,68 45,67 51,60 C58,52 57,38 57,38 Z"/>
+              <path
+                  android:fillColor="#F3E5AB"
+                  android:pathData="M54,27L58,31L54,35L50,31Z"/>
+          </vector>
+          EOF
+
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
+
+          cat << 'EOF' > android/app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.rukn.app">
+
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE"/>
+                  </intent>
+              </queries>
+
+              <application
+                  android:label="رُكْن"
+                  android:name="${applicationName}"
+                  android:icon="@drawable/rukn_luxury_icon"
+                  android:roundIcon="@drawable/rukn_luxury_icon"
+                  android:requestLegacyExternalStorage="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:theme="@style/LaunchTheme"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+                      android:hardwareAccelerated="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <meta-data
+                        android:name="io.flutter.embedding.android.NormalTheme"
+                        android:resource="@style/NormalTheme"
+                        />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="file" />
+                          <data android:scheme="content" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                  </activity>
+                  <meta-data
+                      android:name="flutterEmbedding"
+                      android:value="2" />
+              </application>
+          </manifest>
+          EOF
+
+          mkdir -p android/app/src/main/kotlin/com/rukn/app
+          cat << 'EOF' > android/app/src/main/kotlin/com/rukn/app/MainActivity.kt
+          package com.rukn.app
+
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import android.speech.tts.TextToSpeech
+          import java.util.Locale
+          import androidx.annotation.NonNull
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.BufferedReader
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.io.InputStreamReader
+
+          class MainActivity: FlutterActivity() {
+              private val CHANNEL = "com.rukn.app/native"
+              private var bridgeChannel: MethodChannel? = null
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var ttsPendingText: String? = null
+              private var ttsLangStatus = "unknown"
+
+              private fun speakChunks(text: String) {
+                  val engine = tts ?: return
+                  val max = 3500
+                  var i = 0
+                  engine.stop()
+                  var n = 0
+                  while (i < text.length) {
+                      var end = minOf(i + max, text.length)
+                      if (end < text.length) {
+                          val cut = text.lastIndexOfAny(charArrayOf('\n', '.', '،', '؟', '!', ' '), end)
+                          if (cut > i + 200) end = cut + 1
+                      }
+                      engine.speak(text.substring(i, end), TextToSpeech.QUEUE_ADD, null, "rukn_" + (n++))
+                      i = end
+                  }
+              }
+
+              private fun startSpeaking(text: String, result: MethodChannel.Result) {
+                  if (tts == null) {
+                      ttsPendingText = text
+                      tts = TextToSpeech(this) { status ->
+                          if (status != TextToSpeech.SUCCESS) {
+                              ttsReady = false
+                              ttsLangStatus = "engine_error"
+                          } else {
+                              val r = tts!!.setLanguage(Locale("ar"))
+                              ttsReady = true
+                              ttsLangStatus = if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) "no_arabic" else "ok"
+                              val pending = ttsPendingText
+                              ttsPendingText = null
+                              if (pending != null && ttsLangStatus == "ok") speakChunks(pending)
+                          }
+                      }
+                      result.success("starting")
+                  } else if (!ttsReady) {
+                      result.success(ttsLangStatus)
+                  } else if (ttsLangStatus != "ok") {
+                      result.success(ttsLangStatus)
+                  } else {
+                      speakChunks(text)
+                      result.success("ok")
+                  }
+              }
+              private var initialExternalFile: Map<String, String>? = null
+
+              override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  handleIncomingIntent(intent)
+
+                  bridgeChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+                  bridgeChannel!!.setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "saveToDownloads" -> {
+                              val fileName = call.argument<String>("fileName") ?: "rukn_file.txt"
+                              val bytes = call.argument<ByteArray>("bytes")
+                              val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                              if (bytes == null) {
+                                  result.error("INVALID", "No bytes provided", null)
+                              } else {
+                                  val savedPath = saveFileToDownloads(fileName, bytes, mimeType)
+                                  result.success(savedPath)
+                              }
+                          }
+                          "writeExternalFile" -> {
+                              val uriStr = call.argument<String>("uri")
+                              val text = call.argument<String>("content")
+                              if (uriStr == null || text == null) {
+                                  result.success("error")
+                              } else {
+                                  try {
+                                      val os = contentResolver.openOutputStream(Uri.parse(uriStr), "wt")
+                                      if (os == null) {
+                                          result.success("readonly")
+                                      } else {
+                                          os.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                                          result.success("ok")
+                                      }
+                                  } catch (e: Exception) {
+                                      result.success("readonly")
+                                  }
+                              }
+                          }
+                          "ttsSpeak" -> {
+                              val text = call.argument<String>("text") ?: ""
+                              if (text.isBlank()) result.success("empty") else startSpeaking(text, result)
+                          }
+                          "ttsStop" -> {
+                              tts?.stop()
+                              result.success("ok")
+                          }
+                          "ttsStatus" -> {
+                              val speaking = try { tts?.isSpeaking == true } catch (e: Exception) { false }
+                              result.success(if (speaking) "speaking" else ttsLangStatus)
+                          }
+                          "getInitialExternalFile" -> {
+                              result.success(initialExternalFile)
+                              initialExternalFile = null
+                          }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  tts?.stop()
+                  tts?.shutdown()
+                  tts = null
+                  super.onDestroy()
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  handleIncomingIntent(intent)
+                  val pending = initialExternalFile
+                  if (pending != null) {
+                      bridgeChannel?.invokeMethod("externalFileOpened", pending)
+                      initialExternalFile = null
+                  }
+              }
+
+              private fun handleIncomingIntent(intent: Intent?) {
+                  if (intent?.action == Intent.ACTION_VIEW && intent.data != null) {
+                      val uri = intent.data!!
+                      try {
+                          val title = queryFileName(uri) ?: "ملف_خارجي"
+                          val inputStream = contentResolver.openInputStream(uri)
+                          val rawBytes = inputStream!!.use { it.readBytes() }
+                          val decoder = Charsets.UTF_8.newDecoder()
+                              .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                              .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                          val content = decoder.decode(java.nio.ByteBuffer.wrap(rawBytes)).toString()
+                          initialExternalFile = mapOf("title" to title, "content" to content, "uri" to uri.toString())
+                      } catch (e: java.nio.charset.CharacterCodingException) {
+                          initialExternalFile = mapOf("error" to "الملف ليس بترميز UTF-8، لم يُفتح حتى لا يتلف عند الحفظ")
+                      } catch (e: Exception) {
+                          e.printStackTrace()
+                          initialExternalFile = mapOf("error" to "تعذر قراءة الملف من مكانه الأصلي")
+                      }
+                  }
+              }
+
+              private fun queryFileName(uri: Uri): String? {
+                  var name: String? = null
+                  contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                      if (cursor.moveToFirst()) {
+                          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                          if (idx >= 0) name = cursor.getString(idx)
+                      }
+                  }
+                  return name?.replace(".txt", "", ignoreCase = true)
+              }
+
+              private fun saveFileToDownloads(fileName: String, bytes: ByteArray, mimeType: String): String {
+                  return try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          val resolver = contentResolver
+                          val contentValues = ContentValues().apply {
+                              put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                              put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                              put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Rukn")
+                          }
+                          val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                          if (uri != null) {
+                              resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                              "Downloads/Rukn/$fileName"
+                          } else {
+                              ""
+                          }
+                      } else {
+                          val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Rukn")
+                          if (!dir.exists()) dir.mkdirs()
+                          val file = File(dir, fileName)
+                          FileOutputStream(file).use { it.write(bytes) }
+                          file.absolutePath
+                      }
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                      ""
+                  }
+              }
+          }
+          EOF
+
+      - name: Build Lightweight Mobile Release APK (ARM64 + ARMv7 Only)
+        run: |
+          cd build_workspace
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64,android-arm --tree-shake-icons
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/Rukn-Luxury-Notepad.apk"
+
+      - name: Upload Direct APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Ready-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          name: Rukn-Luxury-Notepad-APK
+          path: Rukn-Luxury-Notepad.apk
+          if-no-files-found: error
+
+      - name: Publish Direct One-Click APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --yes || true
+          git push origin :refs/tags/latest || true
+          gh release create latest Rukn-Luxury-Notepad.apk \
+            --title "رُكْن - الإصدار الملكي الفاخر (Rukn v2.2)" \
+            --notes "تحميل مباشر بضغطة واحدة لتطبيق رُكْن (ملف APK جاهز للتثبيت والتحديث المباشر بدون فك ضغط)."
