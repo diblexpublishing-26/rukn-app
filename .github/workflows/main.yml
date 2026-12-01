@@ -418,6 +418,13 @@ jobs:
                           inject_rnf += f"\n  String get filePath => {path_candidates[0]};"
                       else:
                           inject_rnf += "\n  String get filePath => '';"
+                  if "isLocked" not in rnf_body:
+                      bool_fields = re.findall(r"bool\s+(?:get\s+)?(\w+)", rnf_body)
+                      lock_candidates = [b for b in bool_fields if "lock" in b.lower() or "pin" in b.lower() or "protect" in b.lower()]
+                      if lock_candidates:
+                          inject_rnf += f"\n  bool get isLocked => {lock_candidates[0]};"
+                      else:
+                          inject_rnf += "\n  bool get isLocked => false;"
                   if inject_rnf:
                       sv = re.sub(
                           r"(class\s+RuknNoteFile\s*\{)",
@@ -444,6 +451,14 @@ jobs:
               hs = hs.replace("Icons.photo_Size_select_actual_outlined", "Icons.photo_size_select_actual_outlined")
               hs = hs.replace("showRuknToast(context, s, msg);", "showRuknToast(context, s, msg ?? 'تمت العملية بنجاح');")
               hs = re.sub(r"(\n\s*)created,(\s*\n)", r"\1created!,\2", hs)
+              # Fix unclosed '(' in `final snippet = (_searchQuery.isNotEmpty...;`
+              m_snip = re.search(r"(final\s+snippet\s*=\s*\(_searchQuery\.isNotEmpty[\s\S]*?;)", hs)
+              if m_snip:
+                  stmt = m_snip.group(1)
+                  diff = stmt.count("(") - stmt.count(")")
+                  if diff > 0:
+                      fixed_stmt = stmt[:-1] + (")" * diff) + ";"
+                      hs = hs.replace(stmt, fixed_stmt, 1)
               if os.path.exists("lib/settings_screen.dart"):
                   with open("lib/settings_screen.dart", "r", encoding="utf-8") as fss:
                       ss_content = fss.read()
