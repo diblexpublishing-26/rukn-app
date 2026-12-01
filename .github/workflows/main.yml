@@ -1005,6 +1005,4 @@ jobs:
         run: |
           gh release delete latest --yes || true
           git push origin :refs/tags/latest || true
-          gh release create latest Rukn-Luxury-Notepad.apk \
-            --title "رُكْن - الإصدار الملكي الفاخر (Rukn v2.4.0)" \
-            --notes "تحميل مباشر بضغطة واحدة لتطبيق رُكْن المحدث (ملف APK جاهز للتثبيت المباشر بدون فك
+          gh release create latest Rukn-Luxury-Notepad.apk --title "Rukn v2.4.0" --notes "Ready APK"
