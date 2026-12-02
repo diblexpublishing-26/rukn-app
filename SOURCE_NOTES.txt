@@ -1,16 +1,5 @@
-رُكْن - Source handoff matching the test APK com.rukn.app 2.2.0 (code 22)
-APK SHA-256: a8ab6aedd1e7dbb821d1a8238c6bcb7aaa7368da58eb61c6f9b18e58c962dad6
-
-1. The lib/*.dart files here are byte-identical to the ones compiled into that APK.
-2. The ONLY difference from the build input: the keystore password in .github/workflows/build.yml
-   (4 places) is replaced by REDACTED_KEYSTORE_PASSWORD. Put your original value back
-   (it is in your own original ZIP) to build with the workflow. Otherwise this is the repaired build.yml used.
-3. This ZIP is not an exact reproducibility guarantee: the build also depends on Flutter 3.24.3,
-   font downloads and the signing key. The APK was signed with a locally generated key, not a
-   GitHub Actions key. Updating over an app signed with a different key is not possible.
-4. No keystore, credentials or local.properties are included.
-
-Update v2.4.0-fixed (Turn 4 Hardening):
-- storage_vault.dart: Added serialized atomic write queue (_internalPending/_internalLoops + .tmp rename with flush: true) and SharedPreferences emergency draft recovery on app launch.
-- editor_screen.dart: Eliminated full-widget-tree setState() during Arabic IME typing by isolating stats/save status to ValueNotifiers and skipping cursor-only ticks; reduced autosave debounce to 250ms with PopScope + all AppLifecycleState hooks + 3s periodic safety flush; added explicit TextDirection.rtl, StrutStyle(height: 1.9, leading: 0.35), and vertical contentPadding to prevent Arabic diacritics/descender clipping.
-- Font note: Avoid running tools/center_fonts.py with usWinDescent clipping if using custom bundled TTFs.
+Rukn App v2.5.1+29 (Lightweight ARM64 Test Build)
+- Single Theme: الليلي الماسي (Night Diamond)
+- Fonts (5): Tajawal (default), Segoe UI (compat), Arial (compat), Droid Arabic Naskh, Droid Arabic Kufi
+- RTL Fix: RuknRtlTextController synchronous TextAffinity.upstream + TextLeadingDistribution.even in TextField
+- Build Target: android-arm64 only (Redmi Note 14 / Android 15 / HyperOS 2)
