@@ -1,27 +1,33 @@
 name: Build & Publish Rukn Luxury APK
+
 on:
   push:
-    branches: [ main, master ]
   workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
+
       - name: Configure Gradle Mirror & Kotlin Resolution (Zero-Conflict Mode)
         run: |
           mkdir -p ~/.gradle/init.d
           cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
           def mirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+
           gradle.settingsEvaluated { settings ->
               settings.pluginManagement.repositories.all { repo ->
                   if (repo instanceof MavenArtifactRepository) {
@@ -40,6 +46,7 @@ jobs:
                   }
               }
           }
+
           allprojects {
               buildscript {
                   repositories.all { repo ->
@@ -68,18 +75,21 @@ jobs:
               }
           }
           EOF
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.24.3'
           channel: 'stable'
           cache: true
+
       - name: Cache Permanent Android Signing Keystore
         id: cache-keystore
         uses: actions/cache@v4
         with:
           path: ~/.android/rukn_fixed.keystore
           key: rukn-fixed-signing-keystore-permanent-v1
+
       - name: Generate Fixed Signing Keystore (If Not Cached)
         if: steps.cache-keystore.outputs.cache-hit != 'true'
         run: |
@@ -93,22 +103,33 @@ jobs:
             -storepass RuknLuxury2025 \
             -keypass RuknLuxury2025 \
             -dname "CN=Rukn Luxury App, OU=Mobile, O=Rukn, L=Riyadh, S=Riyadh, C=SA"
+
       - name: Prepare Clean Flutter Workspace, Harmonize Symbols & Download Fonts
         run: |
           mkdir -p build_workspace
           cd build_workspace
           flutter create --org com.rukn --project-name rukn_app --platforms=android .
+          rm -rf android/app/src/main/kotlin/com/rukn/rukn_app
+
           rm -rf lib/*
           cp -r "$GITHUB_WORKSPACE/lib/"* lib/
+
           python3 - << 'PYEOF'
           import re, os
+
+          # -------------------------------------------------------------------------
+          # 1. PRESERVE original lib/smart_arabic_engine.dart & inject missing bridges
+          # -------------------------------------------------------------------------
           if os.path.exists("lib/smart_arabic_engine.dart"):
               with open("lib/smart_arabic_engine.dart", "r", encoding="utf-8") as f:
                   sae = f.read()
+
               if "hijri_calendar.dart" not in sae:
                   sae = "import 'package:hijri/hijri_calendar.dart';\n" + sae
               if "package:intl/intl.dart" not in sae:
                   sae = "import 'package:intl/intl.dart' hide TextDirection;\n" + sae
+
+              # 1a. Add `int get characters` to DocumentStats using its actual field name
               m_stats = re.search(r"class\s+DocumentStats\s*\{([\s\S]*?)\}", sae)
               if m_stats and "get characters" not in m_stats.group(1) and "int characters" not in m_stats.group(1):
                   stats_body = m_stats.group(1)
@@ -126,6 +147,8 @@ jobs:
                       sae,
                       count=1
                   )
+
+              # 1b. Add RkNumberCalcResult helper class with formattedReport
               if "class RkNumberCalcResult" not in sae:
                   calc_cls = '''
           class RkNumberCalcResult {
@@ -135,6 +158,7 @@ jobs:
             final double min;
             final double max;
             final List<double> numbers;
+
             const RkNumberCalcResult({
               required this.count,
               required this.sum,
@@ -143,26 +167,34 @@ jobs:
               required this.max,
               required this.numbers,
             });
+
             bool get hasNumbers => count > 0;
             bool get isEmpty => count == 0;
             bool get isNotEmpty => count > 0;
+
             static String _fmt(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
+
             String get formattedSum => _fmt(sum);
             String get formattedAverage => _fmt(average);
             String get formattedMin => _fmt(min);
             String get formattedMax => _fmt(max);
+
             String get summary => count == 0
                 ? 'لا توجد أرقام في النص المحدد'
                 : 'العدد: ' + count.toString() + ' | المجموع: ' + formattedSum + ' | المتوسط: ' + formattedAverage + ' | الأعلى: ' + formattedMax + ' | الأدنى: ' + formattedMin;
+
             String get formattedReport => summary;
             String get report => summary;
             String get formatted => summary;
             String get text => summary;
+
             @override
             String toString() => summary;
           }
           '''
                   sae = sae + "\n" + calc_cls
+
+              # 1c. Determine how calculateNumbersInText is used in lib/editor_screen.dart
               use_string_return = True
               checks_null = True
               if os.path.exists("lib/editor_screen.dart"):
@@ -176,6 +208,8 @@ jobs:
                       non_str = [p for p in props if p not in ("isEmpty", "isNotEmpty", "length", "trim")]
                       if len(non_str) > 0:
                           use_string_return = False
+
+              # 1d. Inject missing static methods into SmartArabicEngine
               bridge_methods = '''
             static const List<String> _rkArDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
             static const List<String> _rkEnDigits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
@@ -191,6 +225,7 @@ jobs:
             static const List<String> _rkWeekdays = [
               'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت', 'الأحد',
             ];
+
             static String _rkToWestern(String input) {
               String out = input;
               for (int i = 0; i < 10; i++) {
@@ -198,6 +233,7 @@ jobs:
               }
               return out;
             }
+
             static String _rkToArabic(String input) {
               String out = input;
               for (int i = 0; i < 10; i++) {
@@ -205,6 +241,7 @@ jobs:
               }
               return out;
             }
+
             static String _rkNormalize(String input) {
               if (input.isEmpty) return '';
               String s = input.toLowerCase();
@@ -216,6 +253,7 @@ jobs:
               s = s.replaceAll('ئ', 'ي');
               return _rkToWestern(s).trim();
             }
+
             static RkNumberCalcResult _rkAnalyzeNums(String text) {
               final normalized = _rkToWestern(text).replaceAll('٬', '').replaceAll(',', '.');
               final matches = RegExp(r'-?\\d+(?:\\.\\d+)?').allMatches(normalized);
@@ -348,17 +386,25 @@ jobs:
                           bridge_methods += '''
             static RkNumberCalcResult calculateNumbersInText(String text) => _rkAnalyzeNums(text);
           '''
+
               m_engine = re.search(r"class\s+SmartArabicEngine\s*\{", sae)
               if m_engine:
                   insert_pos = m_engine.end()
                   sae = sae[:insert_pos] + "\n" + bridge_methods + "\n" + sae[insert_pos:]
+
               with open("lib/smart_arabic_engine.dart", "w", encoding="utf-8") as f:
                   f.write(sae)
+
+          # -------------------------------------------------------------------------
+          # 2. Harmonize lib/gulf_themes.dart (inspect actual fields & tool class)
+          # -------------------------------------------------------------------------
           if os.path.exists("lib/gulf_themes.dart"):
               with open("lib/gulf_themes.dart", "r", encoding="utf-8") as f:
                   gt = f.read()
+
               for p in ["userName", "headerSubtitle", "signatureText"]:
                   gt = re.sub(rf"\bfinal\s+(String\s+{p}\b)", r"\1", gt)
+
               def build_setter_code(prop_name, setter_name):
                   if f"{setter_name}(" in gt:
                       return ""
@@ -375,24 +421,33 @@ jobs:
                   if re.search(rf"String\s+{prop_name}\b", gt):
                       return f"  Future<void> {setter_name}(String v) async {{\n    {prop_name} = v.trim();\n    notifyListeners();\n  }}\n"
                   return f"  Future<void> {setter_name}(String v) async {{\n    notifyListeners();\n  }}\n"
+
               setters_to_add = (
                   build_setter_code("userName", "setUserName") +
                   build_setter_code("headerSubtitle", "setHeaderSubtitle") +
                   build_setter_code("signatureText", "setSignatureText")
               )
+
               if setters_to_add:
                   last_b = gt.rfind("}")
                   if last_b != -1:
                       gt = gt[:last_b] + "\n" + setters_to_add + "}\n"
+
               if "EditorToolItem" not in gt:
                   m_tool = re.search(r"List<(\w+)>\s+get\s+orderedAllTools", gt)
                   if m_tool and m_tool.group(1) != "EditorToolItem":
                       gt += f"\ntypedef EditorToolItem = {m_tool.group(1)};\n"
+
               with open("lib/gulf_themes.dart", "w", encoding="utf-8") as f:
                   f.write(gt)
+
+          # -------------------------------------------------------------------------
+          # 3. Harmonize lib/storage_vault.dart (inspect actual fields of RuknNoteFile)
+          # -------------------------------------------------------------------------
           if os.path.exists("lib/storage_vault.dart"):
               with open("lib/storage_vault.dart", "r", encoding="utf-8") as f:
                   sv = f.read()
+
               m_sbe = re.search(r"class\s+SafeBackupEntry\s*\{([\s\S]*?)\n\}", sv)
               if m_sbe and "timestamp" not in m_sbe.group(1):
                   dt_fields = re.findall(r"DateTime\s+(?:get\s+)?(\w+)", m_sbe.group(1))
@@ -403,6 +458,7 @@ jobs:
                       sv,
                       count=1
                   )
+
               m_rnf = re.search(r"class\s+RuknNoteFile\s*\{([\s\S]*?)(?=\nclass\s|\Z)", sv)
               if m_rnf:
                   rnf_body = m_rnf.group(1)
@@ -418,13 +474,6 @@ jobs:
                           inject_rnf += f"\n  String get filePath => {path_candidates[0]};"
                       else:
                           inject_rnf += "\n  String get filePath => '';"
-                  if "isLocked" not in rnf_body:
-                      bool_fields = re.findall(r"bool\s+(?:get\s+)?(\w+)", rnf_body)
-                      lock_candidates = [b for b in bool_fields if "lock" in b.lower() or "pin" in b.lower() or "protect" in b.lower()]
-                      if lock_candidates:
-                          inject_rnf += f"\n  bool get isLocked => {lock_candidates[0]};"
-                      else:
-                          inject_rnf += "\n  bool get isLocked => false;"
                   if inject_rnf:
                       sv = re.sub(
                           r"(class\s+RuknNoteFile\s*\{)",
@@ -432,17 +481,25 @@ jobs:
                           sv,
                           count=1
                       )
+
               with open("lib/storage_vault.dart", "w", encoding="utf-8") as f:
                   f.write(sv)
+
+          # -------------------------------------------------------------------------
+          # 4. Harmonize lib/settings_screen.dart & lib/home_screen.dart
+          # -------------------------------------------------------------------------
           if os.path.exists("lib/settings_screen.dart"):
               with open("lib/settings_screen.dart", "r", encoding="utf-8") as f:
                   ss = f.read()
+
               if "class RuknSettingsScreen" in ss and "SettingsScreen =" not in ss and "class SettingsScreen" not in ss:
                   ss += "\ntypedef SettingsScreen = RuknSettingsScreen;\n"
               elif "class SettingsScreen" in ss and "RuknSettingsScreen =" not in ss and "class RuknSettingsScreen" not in ss:
                   ss += "\ntypedef RuknSettingsScreen = SettingsScreen;\n"
+
               with open("lib/settings_screen.dart", "w", encoding="utf-8") as f:
                   f.write(ss)
+
           if os.path.exists("lib/home_screen.dart"):
               with open("lib/home_screen.dart", "r", encoding="utf-8") as f:
                   hs = f.read()
@@ -451,14 +508,7 @@ jobs:
               hs = hs.replace("Icons.photo_Size_select_actual_outlined", "Icons.photo_size_select_actual_outlined")
               hs = hs.replace("showRuknToast(context, s, msg);", "showRuknToast(context, s, msg ?? 'تمت العملية بنجاح');")
               hs = re.sub(r"(\n\s*)created,(\s*\n)", r"\1created!,\2", hs)
-              # Fix unclosed '(' in `final snippet = (_searchQuery.isNotEmpty...;`
-              m_snip = re.search(r"(final\s+snippet\s*=\s*\(_searchQuery\.isNotEmpty[\s\S]*?;)", hs)
-              if m_snip:
-                  stmt = m_snip.group(1)
-                  diff = stmt.count("(") - stmt.count(")")
-                  if diff > 0:
-                      fixed_stmt = stmt[:-1] + (")" * diff) + ";"
-                      hs = hs.replace(stmt, fixed_stmt, 1)
+
               if os.path.exists("lib/settings_screen.dart"):
                   with open("lib/settings_screen.dart", "r", encoding="utf-8") as fss:
                       ss_content = fss.read()
@@ -468,16 +518,19 @@ jobs:
                           "SettingsScreen(settings: s, onOpenToolbarCustomizer: () {})",
                           hs
                       )
+
               if "class HomeScreen" in hs and "RuknHomeScreen =" not in hs and "class RuknHomeScreen" not in hs:
                   hs += "\ntypedef RuknHomeScreen = HomeScreen;\n"
               with open("lib/home_screen.dart", "w", encoding="utf-8") as f:
                   f.write(hs)
+
           if os.path.exists("lib/editor_screen.dart"):
               with open("lib/editor_screen.dart", "r", encoding="utf-8") as f:
                   ed = f.read()
               ed = ed.replace("Icons.Handyman_outlined", "Icons.handyman_outlined")
               with open("lib/editor_screen.dart", "w", encoding="utf-8") as f:
                   f.write(ed)
+
           if os.path.exists("lib/main.dart") and os.path.exists("lib/home_screen.dart"):
               with open("lib/main.dart", "r", encoding="utf-8") as f:
                   md = f.read()
@@ -488,51 +541,80 @@ jobs:
               with open("lib/main.dart", "w", encoding="utf-8") as f:
                   f.write(md)
           PYEOF
+
           mkdir -p assets/fonts
-          BASE_FONT_URL="https://raw.githubusercontent.com/google/fonts/main/ofl"
-          curl -L -s --retry 5 "$BASE_FONT_URL/amiri/Amiri-Regular.ttf" -o assets/fonts/Amiri-Regular.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/amiri/Amiri-Bold.ttf" -o assets/fonts/Amiri-Bold.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/cairo/Cairo%5Bslnt%2Cwght%5D.ttf" -o assets/fonts/Cairo-Regular.ttf
-          cp assets/fonts/Cairo-Regular.ttf assets/fonts/Cairo-Bold.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/tajawal/Tajawal-Regular.ttf" -o assets/fonts/Tajawal-Regular.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/tajawal/Tajawal-Bold.ttf" -o assets/fonts/Tajawal-Bold.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/almarai/Almarai-Regular.ttf" -o assets/fonts/Almarai-Regular.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/almarai/Almarai-Bold.ttf" -o assets/fonts/Almarai-Bold.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/scheherazadenew/ScheherazadeNew-Regular.ttf" -o assets/fonts/ScheherazadeNew-Regular.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/scheherazadenew/ScheherazadeNew-Bold.ttf" -o assets/fonts/ScheherazadeNew-Bold.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/readexpro/ReadexPro%5BHEXP%2Cwght%5D.ttf" -o assets/fonts/ReadexPro-Regular.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/ibmplexsansarabic/IBMPlexSansArabic-Regular.ttf" -o assets/fonts/IBMPlexSansArabic-Regular.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/ibmplexsansarabic/IBMPlexSansArabic-Bold.ttf" -o assets/fonts/IBMPlexSansArabic-Bold.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/notosansarabic/NotoSansArabic%5Bwdth%2Cwght%5D.ttf" -o assets/fonts/NotoSansArabic-Regular.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf" -o assets/fonts/NotoNaskhArabic-Regular.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/playpensansarabic/PlaypenSansArabic%5Bwght%5D.ttf" -o assets/fonts/PlaypenSansArabic.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/arefruqaa/ArefRuqaa-Regular.ttf" -o assets/fonts/ArefRuqaa-Regular.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/arefruqaa/ArefRuqaa-Bold.ttf" -o assets/fonts/ArefRuqaa-Bold.ttf
-          curl -L -s --retry 5 "$BASE_FONT_URL/reemkufi/ReemKufi%5Bwght%5D.ttf" -o assets/fonts/ReemKufi-Regular.ttf
+          python3 - << 'PYEOF'
+          import os, urllib.request
+
+          def is_valid_font(path):
+              if not os.path.exists(path) or os.path.getsize(path) < 4096:
+                  return False
+              with open(path, "rb") as f:
+                  hdr = f.read(4)
+              return hdr in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
+
+          def fetch_first(dest, urls):
+              for u in urls:
+                  try:
+                      req = urllib.request.Request(u, headers={"User-Agent": "RuknBuilder/2.5.1"})
+                      with urllib.request.urlopen(req, timeout=25) as resp:
+                          data = resp.read()
+                      with open(dest, "wb") as out:
+                          out.write(data)
+                      if is_valid_font(dest):
+                          print(f"OK {dest} <- {u} ({len(data)} bytes)")
+                          return True
+                  except Exception as ex:
+                      print(f"Skip {u}: {ex}")
+              raise RuntimeError(f"Failed to download valid font for {dest}")
+
+          OFL = "https://raw.githubusercontent.com/google/fonts/main/ofl"
+          # 1. Tajawal (Default)
+          fetch_first("assets/fonts/Tajawal-Regular.ttf", [f"{OFL}/tajawal/Tajawal-Regular.ttf"])
+          fetch_first("assets/fonts/Tajawal-Bold.ttf", [f"{OFL}/tajawal/Tajawal-Bold.ttf"])
+          # 2. Segoe UI (Open-source geometric humanist Arabic compat)
+          fetch_first("assets/fonts/SegoeUICompat-Regular.ttf", [f"{OFL}/ibmplexsansarabic/IBMPlexSansArabic-Regular.ttf"])
+          fetch_first("assets/fonts/SegoeUICompat-Bold.ttf", [f"{OFL}/ibmplexsansarabic/IBMPlexSansArabic-Bold.ttf"])
+          # 3. Arial (Open-source upright sans Arabic compat)
+          fetch_first("assets/fonts/ArialCompat-Regular.ttf", [f"{OFL}/notosansarabic/NotoSansArabic%5Bwdth%2Cwght%5D.ttf"])
+          # 4. Droid Arabic Naskh (genuine DroidNaskh or NotoNaskhArabic fallback)
+          fetch_first("assets/fonts/DroidNaskh-Regular.ttf", [
+              "https://raw.githubusercontent.com/jenskutilek/free-fonts/master/Droid/Droid%20Arabic%20Naskh/DroidNaskh-Regular.ttf",
+              "https://raw.githubusercontent.com/google/fonts/main/apache/droidarabicnaskh/DroidNaskh-Regular.ttf",
+              f"{OFL}/notonaskharabic/NotoNaskhArabic%5Bwght%5D.ttf",
+          ])
+          # 5. Droid Arabic Kufi (genuine DroidKufi or NotoKufiArabic fallback)
+          fetch_first("assets/fonts/DroidKufi-Regular.ttf", [
+              "https://raw.githubusercontent.com/jenskutilek/free-fonts/master/Droid/Droid%20Arabic%20Kufi/DroidKufi-Regular.ttf",
+              "https://raw.githubusercontent.com/google/fonts/main/apache/droidarabickufi/DroidKufi-Regular.ttf",
+              f"{OFL}/notokufiarabic/NotoKufiArabic%5Bwght%5D.ttf",
+          ])
+          PYEOF
           pip install --quiet fonttools
           python3 - << 'PYEOF'
-          import json
-          from fontTools.ttLib import TTFont
-          K = {"Tajawal": 80, "Cairo": -112, "Almarai": -92, "ReadexPro": -150,
-               "IBMPlexSansArabic": -82, "NotoSansArabic": -108, "Amiri": -40,
-               "NotoNaskhArabic": -11, "ReemKufi": -135, "PlaypenSansArabic": -37}
           import glob, os
+          from fontTools.ttLib import TTFont
+          K = {"Tajawal": 80, "SegoeUICompat": -82, "ArialCompat": -108}
           for path in glob.glob("assets/fonts/*.ttf"):
               fam = os.path.basename(path).split("-")[0].replace(".ttf", "")
               if fam not in K:
                   continue
-              f = TTFont(path); o = f["OS/2"]; h = f["hhea"]
-              k = round(K[fam] * f["head"].unitsPerEm / 1000)
-              h.ascent += k; h.descent += k
-              o.sTypoAscender += k; o.sTypoDescender += k
-              o.usWinAscent += k; o.usWinDescent = max(0, o.usWinDescent - k)
-              f.save(path); print("centered", path, k)
+              try:
+                  f = TTFont(path); o = f["OS/2"]; h = f["hhea"]
+                  k = round(K[fam] * f["head"].unitsPerEm / 1000)
+                  h.ascent += k; h.descent += k
+                  o.sTypoAscender += k; o.sTypoDescender += k
+                  o.usWinAscent += k; o.usWinDescent = max(0, o.usWinDescent - k)
+                  f.save(path)
+                  print("centered", path, k)
+              except Exception as ex:
+                  print("skip center", path, ex)
           PYEOF
           cat << 'EOF' > pubspec.yaml
           name: rukn_app
-          description: "رُكْن - المفكرة العربية الفاخرة"
+          description: "رُكن - المفكرة العربية الفاخرة (نسخة اختبار ARM64)"
           publish_to: 'none'
-          version: 2.4.0+26
+          version: 2.5.1+29
           environment:
             sdk: '>=3.2.0 <4.0.0'
           dependencies:
@@ -543,9 +625,11 @@ jobs:
             shared_preferences: ^2.2.3
             path_provider: ^2.1.3
             share_plus: ^9.0.0
-            intl: ^0.19.0
+            intl: any
+            path: any
             hijri: ^3.0.1
             archive: ^3.6.1
+            file_picker: ^8.0.7
             uuid: ^4.4.0
             wakelock_plus: ^1.2.5
             package_info_plus: ^8.0.0
@@ -554,60 +638,30 @@ jobs:
             assets:
               - assets/fonts/
             fonts:
-              - family: Amiri
-                fonts:
-                  - asset: assets/fonts/Amiri-Regular.ttf
-                  - asset: assets/fonts/Amiri-Bold.ttf
-                    weight: 700
-              - family: Cairo
-                fonts:
-                  - asset: assets/fonts/Cairo-Regular.ttf
-                  - asset: assets/fonts/Cairo-Bold.ttf
-                    weight: 700
               - family: Tajawal
                 fonts:
                   - asset: assets/fonts/Tajawal-Regular.ttf
                   - asset: assets/fonts/Tajawal-Bold.ttf
                     weight: 700
-              - family: Almarai
+              - family: SegoeUICompat
                 fonts:
-                  - asset: assets/fonts/Almarai-Regular.ttf
-                  - asset: assets/fonts/Almarai-Bold.ttf
+                  - asset: assets/fonts/SegoeUICompat-Regular.ttf
+                  - asset: assets/fonts/SegoeUICompat-Bold.ttf
                     weight: 700
-              - family: ScheherazadeNew
+              - family: ArialCompat
                 fonts:
-                  - asset: assets/fonts/ScheherazadeNew-Regular.ttf
-                  - asset: assets/fonts/ScheherazadeNew-Bold.ttf
-                    weight: 700
-              - family: ReadexPro
+                  - asset: assets/fonts/ArialCompat-Regular.ttf
+              - family: DroidArabicNaskh
                 fonts:
-                  - asset: assets/fonts/ReadexPro-Regular.ttf
-              - family: IBMPlexSansArabic
+                  - asset: assets/fonts/DroidNaskh-Regular.ttf
+              - family: DroidArabicKufi
                 fonts:
-                  - asset: assets/fonts/IBMPlexSansArabic-Regular.ttf
-                  - asset: assets/fonts/IBMPlexSansArabic-Bold.ttf
-                    weight: 700
-              - family: NotoSansArabic
-                fonts:
-                  - asset: assets/fonts/NotoSansArabic-Regular.ttf
-              - family: NotoNaskhArabic
-                fonts:
-                  - asset: assets/fonts/NotoNaskhArabic-Regular.ttf
-              - family: PlaypenSansArabic
-                fonts:
-                  - asset: assets/fonts/PlaypenSansArabic.ttf
-              - family: ArefRuqaa
-                fonts:
-                  - asset: assets/fonts/ArefRuqaa-Regular.ttf
-                  - asset: assets/fonts/ArefRuqaa-Bold.ttf
-                    weight: 700
-              - family: ReemKufi
-                fonts:
-                  - asset: assets/fonts/ReemKufi-Regular.ttf
+                  - asset: assets/fonts/DroidKufi-Regular.ttf
           EOF
       - name: Configure Android Project, Luxury Icon & Native Bridge
         run: |
           cd build_workspace
+
           cat << 'EOF' > android/settings.gradle
           pluginManagement {
               def flutterSdkPath = {
@@ -617,20 +671,25 @@ jobs:
                   assert flutterSdkPath != null, "flutter.sdk not set in local.properties"
                   return flutterSdkPath
               }()
+
               includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
+
               repositories {
                   google()
                   mavenCentral()
                   gradlePluginPortal()
               }
           }
+
           plugins {
               id "dev.flutter.flutter-plugin-loader" version "1.0.0"
               id "com.android.application" version "8.1.0" apply false
               id "org.jetbrains.kotlin.android" version "1.8.22" apply false
           }
+
           include ":app"
           EOF
+
           cat << 'EOF' > android/build.gradle
           allprojects {
               repositories {
@@ -645,6 +704,7 @@ jobs:
                   }
               }
           }
+
           rootProject.buildDir = '../build'
           subprojects {
               project.buildDir = "${rootProject.buildDir}/${project.name}"
@@ -652,33 +712,40 @@ jobs:
           subprojects {
               project.evaluationDependsOn(':app')
           }
+
           tasks.register("clean", Delete) {
               delete rootProject.buildDir
           }
           EOF
+
           cat << 'EOF' > android/app/build.gradle
           plugins {
               id "com.android.application"
               id "kotlin-android"
               id "dev.flutter.flutter-gradle-plugin"
           }
+
           android {
               namespace "com.rukn.app"
               compileSdk 34
+
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
+
               kotlinOptions {
                   jvmTarget = '17'
               }
+
               defaultConfig {
                   applicationId "com.rukn.app"
                   minSdkVersion 21
                   targetSdkVersion 34
-                  versionCode 26
-                  versionName "2.4.0"
+                  versionCode 29
+                  versionName "2.5.1"
               }
+
               signingConfigs {
                   release {
                       storeFile file("${System.getProperty('user.home')}/.android/rukn_fixed.keystore")
@@ -687,6 +754,7 @@ jobs:
                       keyPassword "RuknLuxury2025"
                   }
               }
+
               buildTypes {
                   release {
                       signingConfig signingConfigs.release
@@ -698,13 +766,16 @@ jobs:
                   }
               }
           }
+
           flutter {
               source '../..'
           }
+
           dependencies {
               implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
           }
           EOF
+
           mkdir -p android/app/src/main/res/drawable
           cat << 'EOF' > android/app/src/main/res/drawable/rukn_luxury_icon.xml
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -736,10 +807,13 @@ jobs:
                   android:pathData="M54,27L58,31L54,35L50,31Z"/>
           </vector>
           EOF
+
           rm -rf android/app/src/main/res/mipmap-anydpi-v26
+
           cat << 'EOF' > android/app/src/main/AndroidManifest.xml
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="com.rukn.app">
+
               <uses-permission android:name="android.permission.VIBRATE"/>
               <uses-permission android:name="android.permission.WAKE_LOCK"/>
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
@@ -748,15 +822,19 @@ jobs:
                   <intent>
                       <action android:name="android.intent.action.TTS_SERVICE"/>
                   </intent>
+                  <intent>
+                      <action android:name="android.intent.action.OPEN_DOCUMENT_TREE"/>
+                  </intent>
               </queries>
+
               <application
-                  android:label="رُكْن"
+                  android:label="رُكن"
                   android:name="${applicationName}"
                   android:icon="@drawable/rukn_luxury_icon"
                   android:roundIcon="@drawable/rukn_luxury_icon"
                   android:requestLegacyExternalStorage="true">
                   <activity
-                      android:name=".MainActivity"
+                      android:name="com.rukn.app.MainActivity"
                       android:exported="true"
                       android:launchMode="singleTop"
                       android:theme="@style/LaunchTheme"
@@ -786,14 +864,18 @@ jobs:
               </application>
           </manifest>
           EOF
+
           mkdir -p android/app/src/main/kotlin/com/rukn/app
           cat << 'EOF' > android/app/src/main/kotlin/com/rukn/app/MainActivity.kt
           package com.rukn.app
+
+          import android.app.Activity
           import android.content.ContentValues
           import android.content.Intent
           import android.net.Uri
           import android.os.Build
           import android.os.Environment
+          import android.provider.DocumentsContract
           import android.provider.MediaStore
           import android.provider.OpenableColumns
           import android.speech.tts.TextToSpeech
@@ -806,6 +888,7 @@ jobs:
           import java.io.File
           import java.io.FileOutputStream
           import java.io.InputStreamReader
+
           class MainActivity: FlutterActivity() {
               private val CHANNEL = "com.rukn.app/native"
               private var bridgeChannel: MethodChannel? = null
@@ -813,6 +896,7 @@ jobs:
               private var ttsReady = false
               private var ttsPendingText: String? = null
               private var ttsLangStatus = "unknown"
+
               private fun speakChunks(text: String) {
                   val engine = tts ?: return
                   val max = 3500
@@ -829,6 +913,7 @@ jobs:
                       i = end
                   }
               }
+
               private fun startSpeaking(text: String, result: MethodChannel.Result) {
                   if (tts == null) {
                       ttsPendingText = text
@@ -856,9 +941,13 @@ jobs:
                   }
               }
               private var initialExternalFile: Map<String, String>? = null
+              private val REQUEST_PICK_FOLDER = 9411
+              private var pendingFolderResult: MethodChannel.Result? = null
+
               override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
                   handleIncomingIntent(intent)
+
                   bridgeChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
                   bridgeChannel!!.setMethodCallHandler { call, result ->
                       when (call.method) {
@@ -908,16 +997,218 @@ jobs:
                               result.success(initialExternalFile)
                               initialExternalFile = null
                           }
+                          "pickFolderPath" -> {
+                              if (pendingFolderResult != null) {
+                                  try { pendingFolderResult?.success(null) } catch (_: Exception) {}
+                                  pendingFolderResult = null
+                              }
+                              try {
+                                  pendingFolderResult = result
+                                  val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                                      addFlags(
+                                          Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                          Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                          Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                                          Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                                      )
+                                      try {
+                                          putExtra("android.content.extra.SHOW_ADVANCED", true)
+                                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                              putExtra(
+                                                  DocumentsContract.EXTRA_INITIAL_URI,
+                                                  Uri.parse("content://com.android.externalstorage.documents/document/primary%3A")
+                                              )
+                                          }
+                                      } catch (_: Exception) {}
+                                  }
+                                  startActivityForResult(intent, REQUEST_PICK_FOLDER)
+                              } catch (_: Exception) {
+                                  try {
+                                      val basicIntent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                                          addFlags(
+                                              Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                              Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                              Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                                          )
+                                      }
+                                      startActivityForResult(basicIntent, REQUEST_PICK_FOLDER)
+                                  } catch (e2: Exception) {
+                                      pendingFolderResult = null
+                                      result.error("PICKER_UNAVAILABLE", e2.localizedMessage ?: "تعذر فتح منتقي المجلدات", null)
+                                  }
+                              }
+                          }
+                          "getFolderDisplayName" -> {
+                              val uriStr = call.argument<String>("uri") ?: ""
+                              result.success(resolveTreeDisplayName(uriStr))
+                          }
+                          "listFolderTxtFiles" -> {
+                              val uriStr = call.argument<String>("uri") ?: ""
+                              result.success(listTxtDocumentsInTree(uriStr))
+                          }
+                          "writeTreeTextFile" -> {
+                              val docUri = call.argument<String>("docUri")
+                              val text = call.argument<String>("content")
+                              result.success(writeDocUriText(docUri, text))
+                          }
+                          "createTreeTextFile" -> {
+                              val treeUri = call.argument<String>("treeUri") ?: ""
+                              val fileName = call.argument<String>("fileName") ?: "note.txt"
+                              val text = call.argument<String>("content") ?: ""
+                              result.success(createDocInTree(treeUri, fileName, text))
+                          }
+                          "renameTreeTextFile" -> {
+                              val docUri = call.argument<String>("docUri") ?: ""
+                              val newName = call.argument<String>("newName") ?: "note.txt"
+                              result.success(renameDocInTree(docUri, newName))
+                          }
+                          "deleteTreeTextFile" -> {
+                              val docUri = call.argument<String>("docUri") ?: ""
+                              result.success(deleteDocInTree(docUri))
+                          }
                           else -> result.notImplemented()
                       }
                   }
               }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQUEST_PICK_FOLDER) {
+                      val pending = pendingFolderResult
+                      pendingFolderResult = null
+                      if (pending == null) return
+                      val treeUri = if (resultCode == Activity.RESULT_OK) data?.data else null
+                      if (treeUri != null) {
+                          try {
+                              val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                              contentResolver.takePersistableUriPermission(treeUri, rwFlags)
+                          } catch (_: Exception) {
+                              try {
+                                  contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                              } catch (_: Exception) {}
+                          }
+                          pending.success(treeUri.toString())
+                      } else {
+                          pending.success(null)
+                      }
+                  }
+              }
+
+              private fun resolveTreeDisplayName(treeUriStr: String): String {
+                  return try {
+                      val treeUri = Uri.parse(treeUriStr)
+                      val docId = DocumentsContract.getTreeDocumentId(treeUri)
+                      val parts = docId.split(":")
+                      val tail = if (parts.size > 1) parts[1] else docId
+                      val seg = tail.trimEnd('/').substringAfterLast('/')
+                      if (seg.isNotBlank()) seg else "مجلد خارجي"
+                  } catch (_: Exception) {
+                      "مجلد خارجي"
+                  }
+              }
+
+              private fun listTxtDocumentsInTree(treeUriStr: String): List<Map<String, Any>> {
+                  val out = mutableListOf<Map<String, Any>>()
+                  try {
+                      val treeUri = Uri.parse(treeUriStr)
+                      val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                      val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+                      val projection = arrayOf(
+                          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                          DocumentsContract.Document.COLUMN_MIME_TYPE,
+                          DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                      )
+                      contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                          val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                          val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                          val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                          val modCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                          while (cursor.moveToNext()) {
+                              val docId = cursor.getString(idCol) ?: continue
+                              val name = cursor.getString(nameCol) ?: continue
+                              val mime = cursor.getString(mimeCol) ?: ""
+                              if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                              if (!name.lowercase(Locale.ROOT).endsWith(".txt")) continue
+                              val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                              val text = try {
+                                  contentResolver.openInputStream(docUri)?.use { inp ->
+                                      inp.readBytes().toString(Charsets.UTF_8)
+                                  } ?: ""
+                              } catch (_: Exception) { "" }
+                              val title = name.substring(0, name.length - 4)
+                              val modifiedMs = try { cursor.getLong(modCol) } catch (_: Exception) { System.currentTimeMillis() }
+                              out.add(
+                                  mapOf(
+                                      "docUri" to docUri.toString(),
+                                      "title" to title,
+                                      "fileName" to name,
+                                      "content" to text,
+                                      "modifiedMs" to modifiedMs
+                                  )
+                              )
+                          }
+                      }
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                  }
+                  return out
+              }
+
+              private fun writeDocUriText(docUriStr: String?, text: String?): String {
+                  if (docUriStr.isNullOrBlank() || text == null) return "error"
+                  return try {
+                      val uri = Uri.parse(docUriStr)
+                      val os = contentResolver.openOutputStream(uri, "wt") ?: return "readonly"
+                      os.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                      "ok"
+                  } catch (_: Exception) {
+                      "readonly"
+                  }
+              }
+
+              private fun createDocInTree(treeUriStr: String, fileName: String, text: String): Map<String, String>? {
+                  return try {
+                      val treeUri = Uri.parse(treeUriStr)
+                      val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                      val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                      val createdUri = DocumentsContract.createDocument(contentResolver, parentDocUri, "text/plain", fileName)
+                          ?: return null
+                      if (text.isNotEmpty()) {
+                          contentResolver.openOutputStream(createdUri, "wt")?.use {
+                              it.write(text.toByteArray(Charsets.UTF_8))
+                          }
+                      }
+                      mapOf("docUri" to createdUri.toString())
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
+              private fun renameDocInTree(docUriStr: String, newName: String): String? {
+                  return try {
+                      val renamed = DocumentsContract.renameDocument(contentResolver, Uri.parse(docUriStr), newName)
+                      renamed?.toString()
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
+              private fun deleteDocInTree(docUriStr: String): Boolean {
+                  return try {
+                      DocumentsContract.deleteDocument(contentResolver, Uri.parse(docUriStr))
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
               override fun onDestroy() {
                   tts?.stop()
                   tts?.shutdown()
                   tts = null
                   super.onDestroy()
               }
+
               override fun onNewIntent(intent: Intent) {
                   super.onNewIntent(intent)
                   handleIncomingIntent(intent)
@@ -927,6 +1218,7 @@ jobs:
                       initialExternalFile = null
                   }
               }
+
               private fun handleIncomingIntent(intent: Intent?) {
                   if (intent?.action == Intent.ACTION_VIEW && intent.data != null) {
                       val uri = intent.data!!
@@ -947,6 +1239,7 @@ jobs:
                       }
                   }
               }
+
               private fun queryFileName(uri: Uri): String? {
                   var name: String? = null
                   contentResolver.query(uri, null, null, null, null)?.use { cursor ->
@@ -957,6 +1250,7 @@ jobs:
                   }
                   return name?.replace(".txt", "", ignoreCase = true)
               }
+
               private fun saveFileToDownloads(fileName: String, bytes: ByteArray, mimeType: String): String {
                   return try {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -987,22 +1281,27 @@ jobs:
               }
           }
           EOF
-      - name: Build Lightweight Mobile Release APK (ARM64 + ARMv7 Only)
+
+      - name: Build Lightweight ARM64 Release APK (Redmi Note 14 / HyperOS 2)
         run: |
           cd build_workspace
           flutter pub get
-          flutter build apk --release --target-platform android-arm64,android-arm --tree-shake-icons
+          flutter build apk --release --target-platform android-arm64 --tree-shake-icons
           cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/Rukn-Luxury-Notepad.apk"
+
       - name: Upload Direct APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Rukn-Luxury-Notepad-APK
           path: Rukn-Luxury-Notepad.apk
           if-no-files-found: error
+
       - name: Publish Direct One-Click APK to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete latest --yes || true
           git push origin :refs/tags/latest || true
-          gh release create latest Rukn-Luxury-Notepad.apk --title "Rukn v2.4.0" --notes "Ready APK"
+          gh release create latest Rukn-Luxury-Notepad.apk \
+            --title "رُكن - نسخة الاختبار الخفيفة ARM64 (Rukn v2.5.1)" \
+            --notes "تحميل مباشر بضغطة واحدة لتطبيق رُكن (ملف APK جاهز للتثبيت والتحديث المباشر بدون فك ضغط)."
