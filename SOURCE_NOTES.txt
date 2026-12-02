@@ -1,5 +1,5 @@
-Rukn App v2.5.1+29 (Lightweight ARM64 Test Build)
+Rukn App v2.5.1+31 (11-Mode Selection Lab · ARM64 Test Build)
 - Single Theme: الليلي الماسي (Night Diamond)
-- Fonts (5): Tajawal (default), Segoe UI (compat), Arial (compat), Droid Arabic Naskh, Droid Arabic Kufi
-- RTL Fix: RuknRtlTextController synchronous TextAffinity.upstream + TextLeadingDistribution.even in TextField
+- Fonts (5): Tajawal, SegoeUICompat, ArialCompat, DroidArabicNaskh, DroidArabicKufi
+- Selection/Cursor Modes (11 completely isolated implementations selectable in Settings)
 - Build Target: android-arm64 only (Redmi Note 14 / Android 15 / HyperOS 2)

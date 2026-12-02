@@ -46,6 +46,106 @@ class _RuknSettingsScreenState extends State<RuknSettingsScreen> {
     showRuknToast(context, widget.settings, 'تم حفظ التوقيع');
   }
 
+  Future<void> _showSelectionModeDropdownDialog() async {
+    final s = widget.settings;
+    await showDialog(
+      context: context,
+      builder: (ctx) {
+        return AlertDialog(
+          backgroundColor: s.cardColor,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+            side: BorderSide(color: s.borderColor),
+          ),
+          title: Text(
+            'اختر وضع التحديد والمؤشر (١١ وضعاً)',
+            style: TextStyle(
+              fontFamily: s.fontFamily,
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: s.textMainColor,
+            ),
+          ),
+          content: SizedBox(
+            width: double.maxFinite,
+            height: 440,
+            child: ListView.separated(
+              itemCount: GulfThemes.allSelectionModes.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              itemBuilder: (_, idx) {
+                final m = GulfThemes.allSelectionModes[idx];
+                final isSelected = s.selectionFixMode == m.id;
+                return Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () {
+                      RuknHaptics.selection();
+                      s.setSelectionFixMode(m.id);
+                      Navigator.pop(ctx);
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isSelected
+                            ? s.primaryColor.withOpacity(0.10)
+                            : s.bgColor,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: isSelected ? s.primaryInkColor : s.borderColor,
+                          width: isSelected ? 1.6 : 1.0,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  m.name,
+                                  style: TextStyle(
+                                    fontFamily: s.fontFamily,
+                                    fontSize: 13.8,
+                                    fontWeight: FontWeight.w800,
+                                    color: s.textMainColor,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  m.subtitle,
+                                  style: TextStyle(
+                                    fontFamily: s.fontFamily,
+                                    fontSize: 11.5,
+                                    height: 1.35,
+                                    color: s.textSubColor,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (isSelected)
+                            Icon(
+                              Icons.check_circle_rounded,
+                              color: s.primaryInkColor,
+                              size: 20,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Future<void> _showThemeDropdownDialog() async {
     final s = widget.settings;
     await showRuknModalDialog(
@@ -304,6 +404,34 @@ class _RuknSettingsScreenState extends State<RuknSettingsScreen> {
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
                     children: [
+                      // 0. مختبر التحديد والمؤشر (١٠ أوضاع منفصلة)
+                      _buildSectionCard(
+                        s: s,
+                        title: 'محرك التحديد والمؤشر (١١ حلاً)',
+                        icon: Icons.touch_app_rounded,
+                        children: [
+                          _buildDropdownRow(
+                            s: s,
+                            label: 'الوضع النشط',
+                            valueText: s.selectionModeOption.name,
+                            leadingColor: s.accentColor,
+                            accentColor: s.primaryColor,
+                            onTap: _showSelectionModeDropdownDialog,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            s.selectionModeOption.subtitle,
+                            style: TextStyle(
+                              fontFamily: s.fontFamily,
+                              fontSize: 12,
+                              height: 1.45,
+                              color: s.textSubColor,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+
                       // 1. المظهر والثيم والخطوط (قوائم منسدلة مرتبة)
                       _buildSectionCard(
                         s: s,

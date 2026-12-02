@@ -1,9 +1,21 @@
-# رُكن (Rukn App v2.5.1 — نسخة الاختبار الخفيفة ARM64)
+# رُكن (Rukn App v2.5.1 — نسخة المختبر التجريبية بـ 11 وضع تحديد)
 
-نسخة اختبارية مخففة ومخصّصة لأجهزة أندرويد بمعمارية **ARM64** (مثل Redmi Note 14 · Android 15 · HyperOS 2) للتحقق الفعلي من إصلاح المؤشر العربي وتجربة الخطوط الخمسة.
+نسخة اختبارية مخففة ومخصّصة لأجهزة أندرويد بمعمارية **ARM64** (Redmi Note 14 · Android 15 · HyperOS 2) تحتوي على **١١ وضعاً منفصلاً ومستقلاً** لحل مشكلة التحديد وقفز المؤشر العربي مع مبدّل مباشر في الإعدادات.
 
-## أبرز ما تتضمنه هذه النسخة
-- **إصلاح قفز المؤشر العربي (`RTL Soft-Wrap Fix`):** عبر `RuknRtlTextController` و`Listener` و`DefaultTextHeightBehavior(TextLeadingDistribution.even)` داخل `TextField` لوضع المؤشر في نهاية السطر نفسه (`TextAffinity.upstream`) مع حفظ المسافة عند إكمال الكتابة.
-- **ثيم واحد فقط:** **الليلي الماسي** (لحجم أصغر وأبسط).
-- **5 خطوط فقط:** `Tajawal` (الافتراضي) + 4 خطوط تجريبية (`Segoe UI`، `Arial`، `Droid Arabic Naskh`، `Droid Arabic Kufi`) مع بدائل مفتوحة المصدر مطابقة ومفحوصة تلقائياً في مسار البناء.
-- **بناء ARM64 فقط:** `flutter build apk --release --target-platform android-arm64 --tree-shake-icons` (`versionCode 29`، `2.5.1`).
+## الأوضاع الـ ١١ المضمّنة
+1. **أندرويد الأصيل الكامل (مثل TextPad)** عبر `PlatformViewLink` + `EditText`.
+2. **أندرويد الأصيل الخفيف** عبر `AndroidView` + `includeFontPadding=false`.
+3. **فلاتر: التثبيت قبل المسافة** + قفل `١٦٠ms` ضد رجوع الكيبورد.
+4. **فلاتر: حساب السطر الهندسي (`dy`)** ومقارنة ارتفاع النقر الحقيقي.
+5. **فلاتر: تعطيل توقعات الكيبورد (`No-Composing`)** + `TextAlign.start`.
+6. **فلاتر: محرك `EditableText` المباشر** بدون `InputDecorator` أو `expands`.
+7. **فلاتر: التظليل الكامل + `StrutStyle`** (`BoxWidthStyle.max` + `forceStrutHeight`).
+8. **فلاتر: مدّ ذيل التظليل (`0.14em`)** مع حجز `upstream`.
+9. **فلاتر: طبقة `SelectionArea` + مكبّر النظام**.
+10. **فلاتر: التحديد المرن + شريط أزرار ضبط المؤشر الدقيق**.
+11. **فلاتر: تصحيح بعد الإطار (`addPostFrameCallback` + `kTouchSlop`) + `BoxHeightStyle.max` و`Tight` + قراءة بدون تعارض `onDoubleTap`**.
+
+## مواصفات التخفيف
+- **ثيم واحد:** الليلي الماسي فقط.
+- **5 خطوط:** `Tajawal`، `Segoe UI`، `Arial`، `Droid Arabic Naskh`، `Droid Arabic Kufi`.
+- **البناء:** `flutter build apk --release --target-platform android-arm64 --tree-shake-icons` (`versionCode 31`، `2.5.1`).

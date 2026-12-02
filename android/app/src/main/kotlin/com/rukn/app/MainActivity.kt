@@ -2,7 +2,10 @@ package com.rukn.app
 
 import android.app.Activity
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -10,11 +13,26 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
+import android.text.Editable
+import android.text.InputType
+import android.text.Layout
+import android.text.TextWatcher
+import android.text.method.ArrowKeyMovementMethod
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
 import java.util.Locale
 import androidx.annotation.NonNull
+import io.flutter.FlutterInjector
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMessageCodec
+import io.flutter.plugin.platform.PlatformView
+import io.flutter.plugin.platform.PlatformViewFactory
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -77,6 +95,13 @@ class MainActivity: FlutterActivity() {
 
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        flutterEngine
+            .platformViewsController
+            .registry
+            .registerViewFactory(
+                "com.rukn.app/native_editor",
+                RuknNativeEditorFactory(flutterEngine.dartExecutor.binaryMessenger)
+            )
         handleIncomingIntent(intent)
 
         bridgeChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
@@ -409,5 +434,183 @@ class MainActivity: FlutterActivity() {
             e.printStackTrace()
             ""
         }
+    }
+}
+
+class SelectionAwareEditText(context: Context) : EditText(context) {
+    var selectionChangedCallback: ((Int, Int) -> Unit)? = null
+
+    override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        super.onSelectionChanged(selStart, selEnd)
+        selectionChangedCallback?.invoke(selStart, selEnd)
+    }
+}
+
+class RuknNativeEditorFactory(
+    private val messenger: BinaryMessenger
+) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+    override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
+        val params = args as? Map<*, *>
+        return RuknNativeEditorView(context, messenger, viewId, params)
+    }
+}
+
+class RuknNativeEditorView(
+    private val context: Context,
+    messenger: BinaryMessenger,
+    viewId: Int,
+    initialParams: Map<*, *>?
+) : PlatformView {
+    private val channel = MethodChannel(messenger, "com.rukn.app/native_editor_$viewId")
+    private val editText = SelectionAwareEditText(context)
+    private var suppressCallbacks = false
+
+    init {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        editText.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        editText.background = null
+        editText.gravity = Gravity.TOP or Gravity.RIGHT
+        editText.textDirection = View.TEXT_DIRECTION_RTL
+        editText.textAlignment = View.TEXT_ALIGNMENT_GRAVITY
+        editText.inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        editText.isVerticalScrollBarEnabled = true
+        editText.isHorizontalScrollBarEnabled = false
+        editText.movementMethod = ArrowKeyMovementMethod.getInstance()
+        editText.setPadding(dp(20), dp(10), dp(18), dp(72))
+
+        applyStyle(initialParams)
+        val initialText = (initialParams?.get("text") as? String) ?: ""
+        suppressCallbacks = true
+        editText.setText(initialText)
+        val initBase = ((initialParams?.get("base") as? Number)?.toInt() ?: initialText.length)
+            .coerceIn(0, initialText.length)
+        val initExtent = ((initialParams?.get("extent") as? Number)?.toInt() ?: initBase)
+            .coerceIn(0, initialText.length)
+        editText.setSelection(initBase, initExtent)
+        suppressCallbacks = false
+
+        editText.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (suppressCallbacks) return
+                channel.invokeMethod(
+                    "onChanged",
+                    mapOf(
+                        "text" to (s?.toString() ?: ""),
+                        "base" to editText.selectionStart,
+                        "extent" to editText.selectionEnd
+                    )
+                )
+            }
+        })
+
+        editText.selectionChangedCallback = { selStart, selEnd ->
+            if (!suppressCallbacks) {
+                channel.invokeMethod(
+                    "onSelection",
+                    mapOf("base" to selStart, "extent" to selEnd)
+                )
+            }
+        }
+
+        channel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "setValue" -> {
+                    val newText = call.argument<String>("text") ?: ""
+                    val reqBase = call.argument<Int>("base") ?: newText.length
+                    val reqExtent = call.argument<Int>("extent") ?: reqBase
+                    suppressCallbacks = true
+                    try {
+                        if (editText.text?.toString() != newText) {
+                            editText.setText(newText)
+                        }
+                        val len = editText.text?.length ?: 0
+                        val b = reqBase.coerceIn(0, len)
+                        val e = reqExtent.coerceIn(0, len)
+                        if (editText.selectionStart != b || editText.selectionEnd != e) {
+                            editText.setSelection(b, e)
+                        }
+                    } finally {
+                        suppressCallbacks = false
+                    }
+                    result.success(null)
+                }
+                "setStyle" -> {
+                    applyStyle(call.arguments as? Map<*, *>)
+                    result.success(null)
+                }
+                "requestFocus" -> {
+                    editText.requestFocus()
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun applyStyle(params: Map<*, *>?) {
+        if (params == null) return
+        val fontSize = (params["fontSize"] as? Number)?.toFloat() ?: 18f
+        editText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, fontSize)
+
+        val textColor = (params["textColor"] as? Number)?.toInt() ?: Color.BLACK
+        editText.setTextColor(textColor)
+
+        val hintColor = (params["hintColor"] as? Number)?.toInt() ?: Color.GRAY
+        editText.setHintTextColor(hintColor)
+
+        val selColor = (params["selectionColor"] as? Number)?.toInt() ?: 0x44172B4D
+        editText.highlightColor = selColor
+
+        val hintText = params["hintText"] as? String
+        if (hintText != null) {
+            editText.hint = hintText
+        }
+
+        val family = (params["fontFamily"] as? String) ?: "Tajawal"
+        val assetPath = when (family) {
+            "SegoeUICompat" -> "assets/fonts/SegoeUICompat-Regular.ttf"
+            "ArialCompat" -> "assets/fonts/ArialCompat-Regular.ttf"
+            "DroidArabicNaskh" -> "assets/fonts/DroidNaskh-Regular.ttf"
+            "DroidArabicKufi" -> "assets/fonts/DroidKufi-Regular.ttf"
+            else -> "assets/fonts/Tajawal-Regular.ttf"
+        }
+        try {
+            val lookupKey = FlutterInjector.instance().flutterLoader().getLookupKeyForAsset(assetPath)
+            editText.typeface = Typeface.createFromAsset(context.assets, lookupKey)
+        } catch (_: Exception) {
+            editText.typeface = Typeface.DEFAULT
+        }
+
+        val variant = (params["variant"] as? String) ?: "hybrid"
+        if (variant == "tlhc") {
+            editText.includeFontPadding = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                editText.breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
+                editText.hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+            }
+            editText.setLineSpacing(0f, 1.42f)
+        } else {
+            editText.includeFontPadding = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                editText.breakStrategy = Layout.BREAK_STRATEGY_HIGH_QUALITY
+            }
+            editText.setLineSpacing(0f, 1.48f)
+        }
+    }
+
+    override fun getView(): View = editText
+
+    override fun dispose() {
+        editText.selectionChangedCallback = null
+        channel.setMethodCallHandler(null)
     }
 }

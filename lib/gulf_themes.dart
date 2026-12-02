@@ -112,6 +112,18 @@ class RuknFontOption {
   });
 }
 
+class RuknSelectionModeOption {
+  final String id;
+  final String name;
+  final String subtitle;
+
+  const RuknSelectionModeOption({
+    required this.id,
+    required this.name,
+    required this.subtitle,
+  });
+}
+
 class EditorToolDefinition {
   final String id;
   final String label;
@@ -182,6 +194,65 @@ class GulfThemes {
     ),
   ];
 
+  // ١١ وضعاً منفصلاً لاختبار حل مشكلة التحديد وقفز المؤشر العربي
+  static const List<RuknSelectionModeOption> allSelectionModes = [
+    RuknSelectionModeOption(
+      id: 'native_hybrid',
+      name: '١. أندرويد الأصيل (مثل TextPad)',
+      subtitle: 'حقل EditText الأصيل بتركيب هجين + مقابض وشريط نظام أندرويد',
+    ),
+    RuknSelectionModeOption(
+      id: 'native_tlhc',
+      name: '٢. أندرويد الأصيل الخفيف',
+      subtitle: 'EditText سريع + إزالة حشوة الخط والتفاف بسيط',
+    ),
+    RuknSelectionModeOption(
+      id: 'flutter_pre_space',
+      name: '٣. فلاتر: التثبيت قبل المسافة',
+      subtitle: 'يسحب المؤشر قبل مسافة السطر مع قفل ١٦٠ms ضد رجوع الكيبورد',
+    ),
+    RuknSelectionModeOption(
+      id: 'flutter_dy_geometry',
+      name: '٤. فلاتر: حساب السطر الهندسي',
+      subtitle: 'يقيس موضع النقر dy ويرجع المؤشر لنهاية السطر المنقور فعلياً',
+    ),
+    RuknSelectionModeOption(
+      id: 'flutter_no_composing',
+      name: '٥. فلاتر: تعطيل توقعات الكيبورد',
+      subtitle: 'يلغي التصحيح والتوقعات وComposing مع محاذاة TextAlign.start',
+    ),
+    RuknSelectionModeOption(
+      id: 'flutter_raw_editable',
+      name: '٦. فلاتر: محرك EditableText المباشر',
+      subtitle: 'يتجاوز TextField وInputDecorator وحشوة expands نهائياً',
+    ),
+    RuknSelectionModeOption(
+      id: 'flutter_max_strut',
+      name: '٧. فلاتر: التظليل الكامل + Strut',
+      subtitle: 'BoxWidthStyle.max + forceStrutHeight لمنع قص ذيل الحرف',
+    ),
+    RuknSelectionModeOption(
+      id: 'flutter_tail_overhang',
+      name: '٨. فلاتر: مدّ ذيل التظليل + upstream',
+      subtitle: 'امتداد بصري 0.14em لذيل الحروف مع حماية upstream من الكيبورد',
+    ),
+    RuknSelectionModeOption(
+      id: 'flutter_selection_area',
+      name: '٩. فلاتر: طبقة SelectionArea + مكبّر النظام',
+      subtitle: 'محرك SelectionArea للقراءة ومقبض ومكبّر النظام في التحرير',
+    ),
+    RuknSelectionModeOption(
+      id: 'flutter_precision_assist',
+      name: '١٠. فلاتر: التحديد المرن + أزرار المؤشر',
+      subtitle: 'تصحيح هندسي مع شريط تحريك دقيق للحرف والكلمة ونهاية السطر',
+    ),
+    RuknSelectionModeOption(
+      id: 'flutter_postframe_maxheight',
+      name: '١١. فلاتر: تصحيح بعد الإطار + MaxHeight',
+      subtitle: 'AddPostFrameCallback بعتبة kTouchSlop + BoxHeightStyle.max وTight + قراءة بلا تعارض',
+    ),
+  ];
+
   static const List<EditorToolDefinition> allEditorTools = [
     EditorToolDefinition(id: 'undo', label: 'تراجع', icon: Icons.undo_rounded),
     EditorToolDefinition(id: 'redo', label: 'إعادة', icon: Icons.redo_rounded),
@@ -236,6 +307,7 @@ class AppSettingsController extends ChangeNotifier {
   int _themeIndex = 0;
   bool _isDarkMode = false;
   String _fontFamily = 'Tajawal';
+  String _selectionFixMode = 'native_hybrid';
   double _baseFontSize = 18.0;
   double _uiScale = 1.0;
 
@@ -257,6 +329,7 @@ class AppSettingsController extends ChangeNotifier {
   int get themeIndex => _themeIndex;
   bool get isDarkMode => _isDarkMode;
   String get fontFamily => _fontFamily;
+  String get selectionFixMode => _selectionFixMode;
   double get baseFontSize => _baseFontSize;
   double get uiScale => _uiScale;
 
@@ -282,6 +355,12 @@ class AppSettingsController extends ChangeNotifier {
 
   GulfThemeData get theme =>
       GulfThemes.allThemes[_themeIndex.clamp(0, GulfThemes.allThemes.length - 1)];
+
+  RuknSelectionModeOption get selectionModeOption =>
+      GulfThemes.allSelectionModes.firstWhere(
+        (m) => m.id == _selectionFixMode,
+        orElse: () => GulfThemes.allSelectionModes.first,
+      );
 
   RuknFontOption get font => GulfThemes.allFonts.firstWhere(
         (f) => f.family == _fontFamily,
@@ -344,6 +423,11 @@ class AppSettingsController extends ChangeNotifier {
     if (!GulfThemes.allFonts.any((f) => f.family == _fontFamily)) {
       _fontFamily = 'Tajawal';
     }
+    _selectionFixMode =
+        prefs.getString('rukn_selection_fix_mode') ?? 'native_hybrid';
+    if (!GulfThemes.allSelectionModes.any((m) => m.id == _selectionFixMode)) {
+      _selectionFixMode = 'native_hybrid';
+    }
     _baseFontSize = prefs.getDouble('rukn_base_font_size') ?? 18.0;
     _uiScale = (prefs.getDouble('rukn_ui_scale') ?? 1.0).clamp(0.85, 1.35);
 
@@ -399,6 +483,13 @@ class AppSettingsController extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('rukn_dark_mode', _isDarkMode);
+  }
+
+  Future<void> setSelectionFixMode(String modeId) async {
+    _selectionFixMode = modeId;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('rukn_selection_fix_mode', _selectionFixMode);
   }
 
   Future<void> setFontFamily(String family) async {

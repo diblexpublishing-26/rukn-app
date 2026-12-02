@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -12,16 +15,22 @@ import 'share_card_studio.dart';
 import 'settings_screen.dart';
 
 
-/// متحكم نص ذكي يعترض نقرات السطور الملتفة تلقائياً (RTL Soft-Wrap)
-/// ويضبط TextAffinity.upstream فورياً قبل رسم الإطار لمنع قفز المؤشر لأول السطر التالي
-/// مع الإبقاء على المسافة خلف المؤشر عند إكمال الكتابة.
+/// متحكم نص مرن يدعم ٨ أوضاع فلاتر معزولة + مزامنة وضعي أندرويد الأصيلين.
 class RuknRtlTextController extends TextEditingController {
   RuknRtlTextController({super.text});
 
+  String modeId = 'native_hybrid';
   GlobalKey? editorFieldKey;
+
   Offset? _pendingTapPos;
   DateTime? _pendingTapTime;
   bool _isPointerDragged = false;
+
+  // قفل مؤقت لمنع الكيبورد من إرجاع المؤشر أثناء نافذة الصدى الفوري (٢ أوضاع فقط)
+  DateTime? _imeLockUntil;
+  int? _imeLockFromOffset;
+  int? _imeLockTargetOffset;
+  TextAffinity? _imeLockAffinity;
 
   void markPointerDown(Offset globalPosition) {
     _pendingTapPos = globalPosition;
@@ -49,6 +58,21 @@ class RuknRtlTextController extends TextEditingController {
     _isPointerDragged = false;
   }
 
+  void _armImeLock({
+    required int fromOffset,
+    required int targetOffset,
+    required TextAffinity affinity,
+    int durationMs = 160,
+  }) {
+    _imeLockFromOffset = fromOffset;
+    _imeLockTargetOffset = targetOffset;
+    _imeLockAffinity = affinity;
+    _imeLockUntil = DateTime.now().add(Duration(milliseconds: durationMs));
+  }
+
+  bool _isWrapSpace(int cu) =>
+      cu == 0x20 || cu == 0x09 || cu == 0xA0 || cu == 0x200F || cu == 0x200E;
+
   RenderEditable? _findRenderEditable() {
     final ctx = editorFieldKey?.currentContext;
     if (ctx == null) return null;
@@ -69,11 +93,38 @@ class RuknRtlTextController extends TextEditingController {
 
   @override
   set value(TextEditingValue newValue) {
-    final fixed = _maybeFixRtlSoftWrapSelection(newValue);
+    if (modeId == 'native_hybrid' || modeId == 'native_tlhc' || modeId == 'flutter_postframe_maxheight') {
+      super.value = newValue;
+      return;
+    }
+
+    final lockUntil = _imeLockUntil;
+    if (lockUntil != null &&
+        (modeId == 'flutter_pre_space' || modeId == 'flutter_tail_overhang')) {
+      if (DateTime.now().isBefore(lockUntil) &&
+          newValue.text == super.value.text &&
+          newValue.selection.isValid &&
+          newValue.selection.isCollapsed &&
+          newValue.selection.baseOffset == _imeLockFromOffset &&
+          (newValue.selection.baseOffset != _imeLockTargetOffset ||
+              newValue.selection.affinity != _imeLockAffinity)) {
+        super.value = newValue.copyWith(
+          selection: TextSelection.collapsed(
+            offset: _imeLockTargetOffset!,
+            affinity: _imeLockAffinity!,
+          ),
+        );
+        return;
+      } else if (DateTime.now().isAfter(lockUntil)) {
+        _imeLockUntil = null;
+      }
+    }
+
+    final fixed = _applyIsolatedModeFix(newValue);
     super.value = fixed;
   }
 
-  TextEditingValue _maybeFixRtlSoftWrapSelection(TextEditingValue newValue) {
+  TextEditingValue _applyIsolatedModeFix(TextEditingValue newValue) {
     final tapPos = _pendingTapPos;
     final tapTime = _pendingTapTime;
     if (tapPos == null || tapTime == null || _isPointerDragged) {
@@ -85,24 +136,67 @@ class RuknRtlTextController extends TextEditingController {
       return newValue;
     }
 
-    // تطبيق التصحيح فقط عند تغيير المؤشر دون تغيير النص
     if (newValue.text != super.value.text) return newValue;
 
     final sel = newValue.selection;
     if (!sel.isValid || !sel.isCollapsed) return newValue;
-    if (sel.affinity == TextAffinity.upstream) {
-      clearPointer();
-      return newValue;
-    }
 
+    final text = newValue.text;
     final o = sel.baseOffset;
-    if (o <= 0 || o >= newValue.text.length) return newValue;
-    if (newValue.text.codeUnitAt(o - 1) == 0x0A) return newValue;
+    if (o <= 0 || o >= text.length) return newValue;
+    if (text.codeUnitAt(o - 1) == 0x0A) return newValue;
 
     final re = _findRenderEditable();
     if (re == null || !re.attached) return newValue;
 
     try {
+      final localTap = re.globalToLocal(tapPos);
+
+      // الوضعان 4 و 10: تصحيح هندسي مباشر بمقارنة ارتفاع السطر الحقيقي بنقطة النقر
+      if (modeId == 'flutter_dy_geometry' ||
+          modeId == 'flutter_precision_assist') {
+        final caretRect = re.getLocalRectForCaret(sel.base);
+        if (caretRect.top > localTap.dy + 2.0) {
+          int? best;
+          final minK = math.max(0, o - 48);
+          for (int k = o; k >= minK; k--) {
+            final rUp = re.getLocalRectForCaret(
+              TextPosition(offset: k, affinity: TextAffinity.upstream),
+            );
+            if (rUp.top <= localTap.dy + 2.0 &&
+                rUp.bottom >= localTap.dy - 6.0) {
+              best = k;
+              break;
+            }
+            if (k < o) {
+              final rDown = re.getLocalRectForCaret(
+                TextPosition(offset: k, affinity: TextAffinity.downstream),
+              );
+              if (rDown.top <= localTap.dy + 2.0 &&
+                  rDown.bottom >= localTap.dy - 6.0) {
+                best = k;
+                break;
+              }
+            }
+          }
+          if (best != null) {
+            var t = best;
+            while (t > 0 && _isWrapSpace(text.codeUnitAt(t - 1))) {
+              t--;
+            }
+            final target = (t > 0) ? t : best;
+            clearPointer();
+            return newValue.copyWith(
+              selection: TextSelection.collapsed(
+                offset: target,
+                affinity: TextAffinity.downstream,
+              ),
+            );
+          }
+        }
+      }
+
+      // فحص حد الالتفاف المشترك لباقي أوضاع فلاتر المعزولة
       final down = re.getLocalRectForCaret(
         TextPosition(offset: o, affinity: TextAffinity.downstream),
       );
@@ -111,11 +205,69 @@ class RuknRtlTextController extends TextEditingController {
       );
       if ((down.top - up.top).abs() < 1.0) return newValue;
 
-      final localTap = re.globalToLocal(tapPos);
       final midY = (down.center.dy + up.center.dy) / 2.0;
       if (localTap.dy >= midY) return newValue;
 
       clearPointer();
+
+      // الوضع 3: الرجوع قبل مسافة الالتفاف + قفل 160ms ضد ارتداد الكيبورد
+      if (modeId == 'flutter_pre_space') {
+        var t = o;
+        while (t > 0 && _isWrapSpace(text.codeUnitAt(t - 1))) {
+          t--;
+        }
+        final target = (t > 0 && t != o) ? t : o;
+        final aff = (target != o)
+            ? TextAffinity.downstream
+            : TextAffinity.upstream;
+        _armImeLock(
+          fromOffset: o,
+          targetOffset: target,
+          affinity: aff,
+          durationMs: 160,
+        );
+        return newValue.copyWith(
+          selection: TextSelection.collapsed(offset: target, affinity: aff),
+        );
+      }
+
+      // الوضعان 5 و 6: الرجوع قبل مسافة الالتفاف بدون قفل IME
+      if (modeId == 'flutter_no_composing' ||
+          modeId == 'flutter_raw_editable') {
+        var t = o;
+        while (t > 0 && _isWrapSpace(text.codeUnitAt(t - 1))) {
+          t--;
+        }
+        if (t > 0 && t != o) {
+          return newValue.copyWith(
+            selection: TextSelection.collapsed(offset: t),
+          );
+        }
+        return newValue.copyWith(
+          selection: TextSelection.collapsed(
+            offset: o,
+            affinity: TextAffinity.upstream,
+          ),
+        );
+      }
+
+      // الوضع 8: التثبيت على upstream + قفل 180ms
+      if (modeId == 'flutter_tail_overhang') {
+        _armImeLock(
+          fromOffset: o,
+          targetOffset: o,
+          affinity: TextAffinity.upstream,
+          durationMs: 180,
+        );
+        return newValue.copyWith(
+          selection: TextSelection.collapsed(
+            offset: o,
+            affinity: TextAffinity.upstream,
+          ),
+        );
+      }
+
+      // الوضعان 7 و 9: تثبيت TextAffinity.upstream
       return newValue.copyWith(
         selection: TextSelection.collapsed(
           offset: o,
@@ -200,7 +352,8 @@ class _EditorScreenState extends State<EditorScreen>
     _isChecklistMode = widget.note.isChecklist;
     _isEditMode = widget.initialEditMode;
     _textController = RuknRtlTextController(text: widget.note.content)
-      ..editorFieldKey = _editorFieldKey;
+      ..editorFieldKey = _editorFieldKey
+      ..modeId = s.selectionFixMode;
     _lastRecordedText = widget.note.content;
     _statsNotifier = ValueNotifier<DocumentStats>(
       SmartArabicEngine.computeStats(widget.note.content),
@@ -1148,6 +1301,7 @@ class _EditorScreenState extends State<EditorScreen>
 
   @override
   Widget build(BuildContext context) {
+    _textController.modeId = s.selectionFixMode;
     final effectiveFontSize =
         (s.baseFontSize * _zoomFactor * s.fontOpticalScale).clamp(12.0, 50.0);
     final mq = MediaQuery.of(context);
@@ -2172,155 +2326,726 @@ class _EditorScreenState extends State<EditorScreen>
 
   Widget _buildReaderView(double fontSize) {
     final content = _textController.text;
+    final isSelectionAreaMode = s.selectionFixMode == 'flutter_selection_area';
 
+    Widget buildReaderBody() {
+      if (content.trim().isEmpty) {
+        return Padding(
+          padding: const EdgeInsets.only(top: 60),
+          child: Center(
+            child: Text(
+              'الملف فارغ — اضغط على زر "تحرير" في الأعلى أو انقر مرتين للكتابة',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontFamily: s.fontFamily,
+                fontSize: 14,
+                color: s.textSubColor,
+              ),
+            ),
+          ),
+        );
+      }
+
+      if (isSelectionAreaMode) {
+        return SelectionArea(
+          child: (_showInNoteSearch && _inNoteQuery.isNotEmpty)
+              ? Text.rich(
+                  SmartArabicEngine.buildHighlightedTextSpan(
+                    text: content,
+                    query: _inNoteQuery,
+                    baseStyle: TextStyle(
+                      fontFamily: s.fontFamily,
+                      fontFamilyFallback: s.font.fontFamilyFallback,
+                      fontSize: fontSize,
+                      height: 1.72,
+                      color: s.textMainColor,
+                    ),
+                  ),
+                  textDirection: TextDirection.rtl,
+                  textAlign: TextAlign.right,
+                  textHeightBehavior: const TextHeightBehavior(
+                    applyHeightToFirstAscent: true,
+                    applyHeightToLastDescent: true,
+                    leadingDistribution: TextLeadingDistribution.even,
+                  ),
+                )
+              : Text(
+                  content,
+                  textDirection: TextDirection.rtl,
+                  textAlign: TextAlign.right,
+                  textHeightBehavior: const TextHeightBehavior(
+                    applyHeightToFirstAscent: true,
+                    applyHeightToLastDescent: true,
+                    leadingDistribution: TextLeadingDistribution.even,
+                  ),
+                  style: TextStyle(
+                    fontFamily: s.fontFamily,
+                    fontFamilyFallback: s.font.fontFamilyFallback,
+                    fontSize: fontSize,
+                    height: 1.72,
+                    color: s.textMainColor,
+                  ),
+                ),
+        );
+      }
+
+      return (_showInNoteSearch && _inNoteQuery.isNotEmpty)
+          ? SelectableText.rich(
+              SmartArabicEngine.buildHighlightedTextSpan(
+                text: content,
+                query: _inNoteQuery,
+                baseStyle: TextStyle(
+                  fontFamily: s.fontFamily,
+                  fontFamilyFallback: s.font.fontFamilyFallback,
+                  fontSize: fontSize,
+                  height: 1.72,
+                  color: s.textMainColor,
+                ),
+              ),
+              textDirection: TextDirection.rtl,
+              textAlign: TextAlign.right,
+              textHeightBehavior: const TextHeightBehavior(
+                applyHeightToFirstAscent: true,
+                applyHeightToLastDescent: true,
+                leadingDistribution: TextLeadingDistribution.even,
+              ),
+              magnifierConfiguration: TextMagnifierConfiguration.disabled,
+              selectionHeightStyle: s.selectionFixMode == 'flutter_postframe_maxheight'
+                  ? ui.BoxHeightStyle.max
+                  : ui.BoxHeightStyle.includeLineSpacingMiddle,
+              selectionWidthStyle: ui.BoxWidthStyle.tight,
+            )
+          : SelectableText(
+              content,
+              textDirection: TextDirection.rtl,
+              textAlign: TextAlign.right,
+              textHeightBehavior: const TextHeightBehavior(
+                applyHeightToFirstAscent: true,
+                applyHeightToLastDescent: true,
+                leadingDistribution: TextLeadingDistribution.even,
+              ),
+              magnifierConfiguration: TextMagnifierConfiguration.disabled,
+              selectionHeightStyle: s.selectionFixMode == 'flutter_postframe_maxheight'
+                  ? ui.BoxHeightStyle.max
+                  : ui.BoxHeightStyle.includeLineSpacingMiddle,
+              selectionWidthStyle: ui.BoxWidthStyle.tight,
+              style: TextStyle(
+                fontFamily: s.fontFamily,
+                fontFamilyFallback: s.font.fontFamilyFallback,
+                fontSize: fontSize,
+                height: 1.72,
+                color: s.textMainColor,
+              ),
+            );
+    }
+
+    final isP11Mode = s.selectionFixMode == 'flutter_postframe_maxheight';
+    final scrollChild = SingleChildScrollView(
+      controller: _readScrollController,
+      padding: const EdgeInsets.fromLTRB(32, 18, 22, 64),
+      child: SizedBox(
+        width: double.infinity,
+        child: buildReaderBody(),
+      ),
+    );
+    if (isP11Mode) {
+      return scrollChild;
+    }
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onDoubleTap: _toggleReadEditMode,
+      child: scrollChild,
+    );
+  }
+
+  int? _p11Pointer;
+  Offset? _p11PointerDown;
+  bool _p11PointerMoved = false;
+
+  void _p11Down(int pointer, Offset position) {
+    _p11Pointer = pointer;
+    _p11PointerDown = position;
+    _p11PointerMoved = false;
+  }
+
+  void _p11Move(int pointer, Offset position) {
+    if (_p11Pointer != pointer || _p11PointerDown == null) return;
+    if ((position - _p11PointerDown!).distance > kTouchSlop) {
+      _p11PointerMoved = true;
+    }
+  }
+
+  void _p11Reset() {
+    _p11Pointer = null;
+    _p11PointerDown = null;
+    _p11PointerMoved = false;
+  }
+
+  void _p11Up(int pointer, Offset position) {
+    final down = _p11PointerDown;
+    final isTap = _p11Pointer == pointer &&
+        down != null &&
+        !_p11PointerMoved &&
+        (position - down).distance <= kTouchSlop;
+    _p11Reset();
+    if (!isTap) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _correctP11SoftWrapTap(position);
+    });
+  }
+
+  void _p11Cancel(int pointer) {
+    if (_p11Pointer == pointer) _p11Reset();
+  }
+
+  RenderEditable? _findRenderEditableInTree(RenderObject? object) {
+    if (object is RenderEditable) return object;
+    RenderEditable? result;
+    object?.visitChildren((child) {
+      result ??= _findRenderEditableInTree(child);
+    });
+    return result;
+  }
+
+  bool _isHardLineBreakAt(String text, int index) {
+    if (index < 0 || index >= text.length) return false;
+    final cu = text.codeUnitAt(index);
+    return cu == 0x0A || cu == 0x0D;
+  }
+
+  void _correctP11SoftWrapTap(Offset globalPosition) {
+    if (s.selectionFixMode != 'flutter_postframe_maxheight') return;
+    final value = _textController.value;
+    final selection = value.selection;
+    if (!selection.isValid || !selection.isCollapsed) return;
+
+    final offset = selection.extentOffset;
+    if (offset < 0 || offset > value.text.length) return;
+    if (_isHardLineBreakAt(value.text, offset - 1) ||
+        _isHardLineBreakAt(value.text, offset)) {
+      return;
+    }
+
+    final editable = _findRenderEditableInTree(
+      _editorFieldKey.currentContext?.findRenderObject(),
+    );
+    if (editable == null || !editable.attached) return;
+
+    try {
+      final upstreamRect = editable.getLocalRectForCaret(
+        ui.TextPosition(offset: offset, affinity: ui.TextAffinity.upstream),
+      );
+      final downstreamRect = editable.getLocalRectForCaret(
+        ui.TextPosition(offset: offset, affinity: ui.TextAffinity.downstream),
+      );
+      if ((upstreamRect.center.dy - downstreamRect.center.dy).abs() < 1.0) {
+        return;
+      }
+
+      final tapY = editable.globalToLocal(globalPosition).dy;
+      final upstreamDistance = (tapY - upstreamRect.center.dy).abs();
+      final downstreamDistance = (tapY - downstreamRect.center.dy).abs();
+
+      if (upstreamDistance < downstreamDistance) {
+        _textController.value = value.copyWith(
+          selection: TextSelection.collapsed(
+            offset: offset,
+            affinity: ui.TextAffinity.upstream,
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
+  final GlobalKey _tailPaintKey = GlobalKey();
+
+  void _nudgeCursor(int delta) {
+    final text = _textController.text;
+    final sel = _textController.selection;
+    final cur = sel.isValid ? sel.extentOffset : text.length;
+    final next = (cur + delta).clamp(0, text.length);
+    _textController.selection = TextSelection.collapsed(offset: next);
+    _editorFocusNode.requestFocus();
+  }
+
+  void _selectCurrentWord() {
+    final text = _textController.text;
+    if (text.isEmpty) return;
+    final sel = _textController.selection;
+    int pos = sel.isValid ? sel.baseOffset.clamp(0, text.length) : 0;
+    if (pos == text.length && pos > 0) pos--;
+    bool isSep(int cu) =>
+        cu == 0x20 ||
+        cu == 0x0A ||
+        cu == 0x0D ||
+        cu == 0x09 ||
+        cu == 0x060C ||
+        cu == 0x061B ||
+        cu == 0x061F ||
+        cu == 0x2E ||
+        cu == 0x2C ||
+        cu == 0x3A ||
+        cu == 0x3B ||
+        cu == 0x21;
+    if (pos > 0 && isSep(text.codeUnitAt(pos)) && !isSep(text.codeUnitAt(pos - 1))) {
+      pos--;
+    }
+    if (isSep(text.codeUnitAt(pos))) return;
+    int start = pos;
+    int end = pos + 1;
+    while (start > 0 && !isSep(text.codeUnitAt(start - 1))) {
+      start--;
+    }
+    while (end < text.length && !isSep(text.codeUnitAt(end))) {
+      end++;
+    }
+    _textController.selection = TextSelection(baseOffset: start, extentOffset: end);
+    _editorFocusNode.requestFocus();
+  }
+
+  void _jumpLineEdge({required bool toEnd}) {
+    final text = _textController.text;
+    if (text.isEmpty) return;
+    final sel = _textController.selection;
+    int pos = sel.isValid ? sel.baseOffset.clamp(0, text.length) : 0;
+    if (toEnd) {
+      int end = pos;
+      while (end < text.length && text.codeUnitAt(end) != 0x0A) {
+        end++;
+      }
+      _textController.selection = TextSelection.collapsed(offset: end);
+    } else {
+      int start = pos;
+      while (start > 0 && text.codeUnitAt(start - 1) != 0x0A) {
+        start--;
+      }
+      _textController.selection = TextSelection.collapsed(offset: start);
+    }
+    _editorFocusNode.requestFocus();
+  }
+
+  Widget _buildPrecisionAssistBar() {
+    Widget chip(String label, VoidCallback onTap) {
+      return Padding(
+        padding: const EdgeInsets.only(left: 6),
+        child: Material(
+          color: s.cardColor,
+          borderRadius: BorderRadius.circular(10),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: () {
+              RuknHaptics.selection();
+              onTap();
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: s.borderColor),
+              ),
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontFamily: s.fontFamily,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: s.textMainColor,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      decoration: BoxDecoration(
+        color: s.bgColor,
+        border: Border(top: BorderSide(color: s.borderColor.withOpacity(0.7))),
+      ),
       child: SingleChildScrollView(
-        controller: _readScrollController,
-        // مساحة يسار أوسع لضمان سهولة سحب مقبض التحديد عند آخر حرف عربي دون تعارض مع حافة الشاشة
-        padding: const EdgeInsets.fromLTRB(32, 18, 22, 64),
-        child: SizedBox(
-          width: double.infinity,
-          child: content.trim().isEmpty
-              ? Padding(
-                  padding: const EdgeInsets.only(top: 60),
-                  child: Center(
-                    child: Text(
-                      'الملف فارغ — اضغط على زر "تحرير" في الأعلى أو انقر مرتين للكتابة',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontFamily: s.fontFamily,
-                        fontSize: 14,
-                        color: s.textSubColor,
-                      ),
-                    ),
-                  ),
-                )
-              : (_showInNoteSearch && _inNoteQuery.isNotEmpty)
-                  ? SelectableText.rich(
-                      SmartArabicEngine.buildHighlightedTextSpan(
-                        text: content,
-                        query: _inNoteQuery,
-                        baseStyle: TextStyle(
-                          fontFamily: s.fontFamily,
-                          fontFamilyFallback: s.font.fontFamilyFallback,
-                          fontSize: fontSize,
-                          height: 1.72,
-                          color: s.textMainColor,
-                        ),
-                      ),
-                      textDirection: TextDirection.rtl,
-                      textAlign: TextAlign.right,
-                      textHeightBehavior: const TextHeightBehavior(
-                        applyHeightToFirstAscent: true,
-                        applyHeightToLastDescent: true,
-                        leadingDistribution: TextLeadingDistribution.even,
-                      ),
-                      magnifierConfiguration: TextMagnifierConfiguration.disabled,
-                      selectionHeightStyle: ui.BoxHeightStyle.includeLineSpacingMiddle,
-                      selectionWidthStyle: ui.BoxWidthStyle.tight,
-                    )
-                  : SelectableText(
-                      content,
-                      textDirection: TextDirection.rtl,
-                      textAlign: TextAlign.right,
-                      textHeightBehavior: const TextHeightBehavior(
-                        applyHeightToFirstAscent: true,
-                        applyHeightToLastDescent: true,
-                        leadingDistribution: TextLeadingDistribution.even,
-                      ),
-                      magnifierConfiguration: TextMagnifierConfiguration.disabled,
-                      selectionHeightStyle: ui.BoxHeightStyle.includeLineSpacingMiddle,
-                      selectionWidthStyle: ui.BoxWidthStyle.tight,
-                      style: TextStyle(
-                        fontFamily: s.fontFamily,
-                        fontFamilyFallback: s.font.fontFamilyFallback,
-                        fontSize: fontSize,
-                        height: 1.72,
-                        color: s.textMainColor,
-                      ),
-                    ),
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            chip('→ حرف', () => _nudgeCursor(-1)),
+            chip('حرف ←', () => _nudgeCursor(1)),
+            chip('تحديد الكلمة', _selectCurrentWord),
+            chip('أول السطر', () => _jumpLineEdge(toEnd: false)),
+            chip('نهاية السطر', () => _jumpLineEdge(toEnd: true)),
+          ],
         ),
       ),
     );
   }
 
-  Widget _buildEditorView(double fontSize, {bool compactLandscape = false}) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        compactLandscape ? 16 : 22,
-        compactLandscape ? 4 : 10,
-        compactLandscape ? 14 : 18,
-        compactLandscape ? 4 : 12,
-      ),
-      child: Listener(
-        behavior: HitTestBehavior.translucent,
-        onPointerDown: (e) => _textController.markPointerDown(e.position),
-        onPointerMove: (e) => _textController.markPointerMove(e.position),
-        onPointerUp: (e) => _textController.markPointerUp(e.position),
-        onPointerCancel: (_) => _textController.clearPointer(),
-        child: DefaultTextHeightBehavior(
-          textHeightBehavior: const TextHeightBehavior(
-            applyHeightToFirstAscent: true,
-            applyHeightToLastDescent: true,
-            leadingDistribution: TextLeadingDistribution.even,
+  Widget _buildStandardFlutterField({
+    required double fontSize,
+    required bool compactLandscape,
+    ui.BoxWidthStyle widthStyle = ui.BoxWidthStyle.tight,
+    ui.BoxHeightStyle heightStyle = ui.BoxHeightStyle.includeLineSpacingMiddle,
+    StrutStyle? strutStyle,
+    TextAlign textAlign = TextAlign.right,
+    bool autocorrect = true,
+    bool enableSuggestions = true,
+    TextMagnifierConfiguration? magnifierConfiguration,
+    TextSelectionControls? selectionControls,
+  }) {
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (e) => _textController.markPointerDown(e.position),
+      onPointerMove: (e) => _textController.markPointerMove(e.position),
+      onPointerUp: (e) => _textController.markPointerUp(e.position),
+      onPointerCancel: (_) => _textController.clearPointer(),
+      child: DefaultTextHeightBehavior(
+        textHeightBehavior: const TextHeightBehavior(
+          applyHeightToFirstAscent: true,
+          applyHeightToLastDescent: true,
+          leadingDistribution: TextLeadingDistribution.even,
+        ),
+        child: TextField(
+          key: _editorFieldKey,
+          controller: _textController,
+          focusNode: _editorFocusNode,
+          scrollController: _editScrollController,
+          expands: true,
+          maxLines: null,
+          minLines: null,
+          textAlignVertical: TextAlignVertical.top,
+          keyboardType: TextInputType.multiline,
+          textInputAction: TextInputAction.newline,
+          textDirection: TextDirection.rtl,
+          textAlign: textAlign,
+          autocorrect: autocorrect,
+          enableSuggestions: enableSuggestions,
+          smartDashesType: autocorrect ? SmartDashesType.enabled : SmartDashesType.disabled,
+          smartQuotesType: autocorrect ? SmartQuotesType.enabled : SmartQuotesType.disabled,
+          enableInteractiveSelection: true,
+          selectionControls: selectionControls,
+          magnifierConfiguration:
+              magnifierConfiguration ?? TextMagnifierConfiguration.disabled,
+          selectionHeightStyle: heightStyle,
+          selectionWidthStyle: widthStyle,
+          strutStyle: strutStyle,
+          cursorWidth: 2.0,
+          cursorRadius: const Radius.circular(1.5),
+          scrollPadding: EdgeInsets.fromLTRB(
+            16,
+            16,
+            16,
+            compactLandscape ? 28 : 80,
           ),
-          child: TextField(
-            key: _editorFieldKey,
-            controller: _textController,
-            focusNode: _editorFocusNode,
-            scrollController: _editScrollController,
-            expands: true,
-            maxLines: null,
-            minLines: null,
-            textAlignVertical: TextAlignVertical.top,
-            keyboardType: TextInputType.multiline,
-            textInputAction: TextInputAction.newline,
-            textDirection: TextDirection.rtl,
-            textAlign: TextAlign.right,
-            enableInteractiveSelection: true,
-            magnifierConfiguration: TextMagnifierConfiguration.disabled,
-            selectionHeightStyle: ui.BoxHeightStyle.includeLineSpacingMiddle,
-            selectionWidthStyle: ui.BoxWidthStyle.tight,
-            cursorWidth: 2.0,
-            cursorRadius: const Radius.circular(1.5),
-            scrollPadding: EdgeInsets.fromLTRB(
-              16,
-              16,
-              16,
-              compactLandscape ? 28 : 80,
+          style: TextStyle(
+            fontFamily: s.fontFamily,
+            fontFamilyFallback: s.font.fontFamilyFallback,
+            fontSize: fontSize,
+            height: 1.70,
+            leadingDistribution: TextLeadingDistribution.even,
+            color: s.textMainColor,
+          ),
+          decoration: InputDecoration(
+            contentPadding: EdgeInsets.only(
+              top: compactLandscape ? 2 : 6,
+              bottom: compactLandscape ? 24 : 88,
+              left: 14,
+              right: 6,
             ),
-            style: TextStyle(
+            isCollapsed: false,
+            hintText: 'ابدأ الكتابة في رُكنك الخاص...',
+            hintTextDirection: TextDirection.rtl,
+            hintStyle: TextStyle(
               fontFamily: s.fontFamily,
               fontFamilyFallback: s.font.fontFamilyFallback,
               fontSize: fontSize,
-              height: 1.70,
-              leadingDistribution: TextLeadingDistribution.even,
-              color: s.textMainColor,
+              color: s.textSubColor.withOpacity(0.55),
             ),
-            decoration: InputDecoration(
-              contentPadding: EdgeInsets.only(
-                top: compactLandscape ? 2 : 6,
-                bottom: compactLandscape ? 24 : 88,
-                left: 14,
-                right: 6,
-              ),
-              isCollapsed: false,
-              hintText: 'ابدأ الكتابة في رُكنك الخاص...',
-              hintTextDirection: TextDirection.rtl,
-              hintStyle: TextStyle(
-                fontFamily: s.fontFamily,
-                fontFamilyFallback: s.font.fontFamilyFallback,
-                fontSize: fontSize,
-                color: s.textSubColor.withOpacity(0.55),
-              ),
-              border: InputBorder.none,
-            ),
+            border: InputBorder.none,
           ),
         ),
       ),
     );
+  }
+
+  Widget _buildRawEditableMode(double fontSize, {required bool compactLandscape}) {
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (e) => _textController.markPointerDown(e.position),
+      onPointerMove: (e) => _textController.markPointerMove(e.position),
+      onPointerUp: (e) => _textController.markPointerUp(e.position),
+      onPointerCancel: (_) => _textController.clearPointer(),
+      child: LayoutBuilder(
+        builder: (ctx, constraints) {
+          return SingleChildScrollView(
+            controller: _editScrollController,
+            padding: EdgeInsets.only(
+              top: compactLandscape ? 2 : 6,
+              bottom: compactLandscape ? 24 : 88,
+              left: 14,
+              right: 6,
+            ),
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: () => _editorFocusNode.requestFocus(),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minHeight: math.max(120, constraints.maxHeight - 80),
+                  minWidth: constraints.maxWidth,
+                ),
+                child: EditableText(
+                  key: _editorFieldKey,
+                  controller: _textController,
+                  focusNode: _editorFocusNode,
+                  maxLines: null,
+                  keyboardType: TextInputType.multiline,
+                  textInputAction: TextInputAction.newline,
+                  textDirection: TextDirection.rtl,
+                  textAlign: TextAlign.right,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableInteractiveSelection: true,
+                  selectionControls: materialTextSelectionControls,
+                  selectionColor: s.primaryColor.withOpacity(0.28),
+                  selectionHeightStyle: ui.BoxHeightStyle.includeLineSpacingMiddle,
+                  selectionWidthStyle: ui.BoxWidthStyle.tight,
+                  cursorColor: s.primaryInkColor,
+                  backgroundCursorColor: s.textSubColor.withOpacity(0.3),
+                  cursorWidth: 2.0,
+                  cursorRadius: const Radius.circular(1.5),
+                  magnifierConfiguration: TextMagnifierConfiguration.disabled,
+                  textHeightBehavior: const TextHeightBehavior(
+                    applyHeightToFirstAscent: true,
+                    applyHeightToLastDescent: true,
+                    leadingDistribution: TextLeadingDistribution.even,
+                  ),
+                  style: TextStyle(
+                    fontFamily: s.fontFamily,
+                    fontFamilyFallback: s.font.fontFamilyFallback,
+                    fontSize: fontSize,
+                    height: 1.70,
+                    leadingDistribution: TextLeadingDistribution.even,
+                    color: s.textMainColor,
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildEditorView(double fontSize, {bool compactLandscape = false}) {
+    final mode = s.selectionFixMode;
+    _textController.modeId = mode;
+
+    // الوضعان ١ و ٢: حقل أندرويد الأصيل (EditText) معزولان تماماً
+    if (mode == 'native_hybrid' || mode == 'native_tlhc') {
+      return _RuknNativeAndroidEditor(
+        key: ValueKey('native_editor_${mode}_${widget.note.file.path}'),
+        controller: _textController,
+        variant: mode == 'native_tlhc' ? 'tlhc' : 'hybrid',
+        fontFamily: s.fontFamily,
+        fontSize: fontSize,
+        textColor: s.textMainColor,
+        hintColor: s.textSubColor.withOpacity(0.55),
+        selectionColor: s.primaryColor.withOpacity(0.32),
+        hintText: 'ابدأ الكتابة في رُكنك الخاص...',
+      );
+    }
+
+    final pad = EdgeInsets.fromLTRB(
+      compactLandscape ? 16 : 22,
+      compactLandscape ? 4 : 10,
+      compactLandscape ? 14 : 18,
+      compactLandscape ? 4 : 12,
+    );
+
+    switch (mode) {
+      case 'flutter_pre_space':
+        return Padding(
+          padding: pad,
+          child: _buildStandardFlutterField(
+            fontSize: fontSize,
+            compactLandscape: compactLandscape,
+          ),
+        );
+
+      case 'flutter_dy_geometry':
+        return Padding(
+          padding: pad,
+          child: _buildStandardFlutterField(
+            fontSize: fontSize,
+            compactLandscape: compactLandscape,
+          ),
+        );
+
+      case 'flutter_no_composing':
+        return Padding(
+          padding: pad,
+          child: _buildStandardFlutterField(
+            fontSize: fontSize,
+            compactLandscape: compactLandscape,
+            textAlign: TextAlign.start,
+            autocorrect: false,
+            enableSuggestions: false,
+          ),
+        );
+
+      case 'flutter_raw_editable':
+        return Padding(
+          padding: pad,
+          child: _buildRawEditableMode(
+            fontSize,
+            compactLandscape: compactLandscape,
+          ),
+        );
+
+      case 'flutter_max_strut':
+        return Padding(
+          padding: pad,
+          child: _buildStandardFlutterField(
+            fontSize: fontSize,
+            compactLandscape: compactLandscape,
+            widthStyle: ui.BoxWidthStyle.max,
+            heightStyle: ui.BoxHeightStyle.max,
+            strutStyle: StrutStyle(
+              fontFamily: s.fontFamily,
+              fontFamilyFallback: s.font.fontFamilyFallback,
+              fontSize: fontSize,
+              height: 1.70,
+              forceStrutHeight: true,
+            ),
+          ),
+        );
+
+      case 'flutter_tail_overhang':
+        return Padding(
+          padding: pad,
+          child: Stack(
+            children: [
+              _buildStandardFlutterField(
+                fontSize: fontSize,
+                compactLandscape: compactLandscape,
+              ),
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: CustomPaint(
+                    key: _tailPaintKey,
+                    painter: _RuknTailOverhangPainter(
+                      controller: _textController,
+                      scrollController: _editScrollController,
+                      editorFieldKey: _editorFieldKey,
+                      paintKey: _tailPaintKey,
+                      fontSize: fontSize,
+                      lineHeightFactor: 1.70,
+                      selectionColor: s.primaryColor.withOpacity(0.28),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+
+      case 'flutter_selection_area':
+        return Padding(
+          padding: pad,
+          child: _buildStandardFlutterField(
+            fontSize: fontSize,
+            compactLandscape: compactLandscape,
+            selectionControls: materialTextSelectionControls,
+            magnifierConfiguration: TextMagnifier.adaptiveMagnifierConfiguration,
+          ),
+        );
+
+      case 'flutter_postframe_maxheight':
+        return Padding(
+          padding: pad,
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: (e) => _p11Down(e.pointer, e.position),
+            onPointerMove: (e) => _p11Move(e.pointer, e.position),
+            onPointerUp: (e) => _p11Up(e.pointer, e.position),
+            onPointerCancel: (e) => _p11Cancel(e.pointer),
+            child: TextField(
+              key: _editorFieldKey,
+              controller: _textController,
+              focusNode: _editorFocusNode,
+              scrollController: _editScrollController,
+              expands: true,
+              maxLines: null,
+              minLines: null,
+              textAlignVertical: TextAlignVertical.top,
+              keyboardType: TextInputType.multiline,
+              textInputAction: TextInputAction.newline,
+              textDirection: TextDirection.rtl,
+              textAlign: TextAlign.right,
+              enableInteractiveSelection: true,
+              magnifierConfiguration: TextMagnifierConfiguration.disabled,
+              selectionHeightStyle: ui.BoxHeightStyle.max,
+              selectionWidthStyle: ui.BoxWidthStyle.tight,
+              cursorWidth: 2.0,
+              cursorRadius: const Radius.circular(1.5),
+              scrollPadding: EdgeInsets.fromLTRB(
+                16,
+                16,
+                16,
+                compactLandscape ? 28 : 80,
+              ),
+              style: TextStyle(
+                fontFamily: s.fontFamily,
+                fontFamilyFallback: s.font.fontFamilyFallback,
+                fontSize: fontSize,
+                height: 1.70,
+                color: s.textMainColor,
+              ),
+              decoration: InputDecoration(
+                contentPadding: EdgeInsets.only(
+                  top: compactLandscape ? 2 : 6,
+                  bottom: compactLandscape ? 24 : 88,
+                  left: 14,
+                  right: 6,
+                ),
+                isCollapsed: false,
+                hintText: 'ابدأ الكتابة في رُكنك الخاص...',
+                hintTextDirection: TextDirection.rtl,
+                hintStyle: TextStyle(
+                  fontFamily: s.fontFamily,
+                  fontFamilyFallback: s.font.fontFamilyFallback,
+                  fontSize: fontSize,
+                  color: s.textSubColor.withOpacity(0.55),
+                ),
+                border: InputBorder.none,
+              ),
+            ),
+          ),
+        );
+
+      case 'flutter_precision_assist':
+      default:
+        return Column(
+          children: [
+            Expanded(
+              child: Padding(
+                padding: pad,
+                child: _buildStandardFlutterField(
+                  fontSize: fontSize,
+                  compactLandscape: compactLandscape,
+                  heightStyle: ui.BoxHeightStyle.strut,
+                  strutStyle: StrutStyle(
+                    fontFamily: s.fontFamily,
+                    fontFamilyFallback: s.font.fontFamilyFallback,
+                    fontSize: fontSize,
+                    height: 1.70,
+                    forceStrutHeight: true,
+                  ),
+                ),
+              ),
+            ),
+            _buildPrecisionAssistBar(),
+          ],
+        );
+    }
   }
 
   Widget _buildBottomStatsBar() {
@@ -2379,6 +3104,276 @@ class _EditorScreenState extends State<EditorScreen>
           ],
         ),
       ),
+    );
+  }
+}
+
+class _RuknTailOverhangPainter extends CustomPainter {
+  final RuknRtlTextController controller;
+  final ScrollController scrollController;
+  final GlobalKey editorFieldKey;
+  final GlobalKey paintKey;
+  final double fontSize;
+  final double lineHeightFactor;
+  final Color selectionColor;
+
+  _RuknTailOverhangPainter({
+    required this.controller,
+    required this.scrollController,
+    required this.editorFieldKey,
+    required this.paintKey,
+    required this.fontSize,
+    required this.lineHeightFactor,
+    required this.selectionColor,
+  }) : super(repaint: Listenable.merge([controller, scrollController]));
+
+  RenderEditable? _findRenderEditable() {
+    final ctx = editorFieldKey.currentContext;
+    if (ctx == null) return null;
+    RenderEditable? found;
+    void visit(RenderObject o) {
+      if (found != null) return;
+      if (o is RenderEditable) {
+        found = o;
+        return;
+      }
+      o.visitChildren(visit);
+    }
+
+    final ro = ctx.findRenderObject();
+    if (ro != null) visit(ro);
+    return found;
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final sel = controller.selection;
+    if (!sel.isValid || sel.isCollapsed) return;
+
+    final re = _findRenderEditable();
+    final me = paintKey.currentContext?.findRenderObject();
+    if (re == null || !re.attached || me is! RenderBox || !me.attached) return;
+
+    try {
+      final pts = re.getEndpointsForSelection(sel);
+      if (pts.length < 2) return;
+      final endPt = pts.last;
+
+      final lineH = fontSize * lineHeightFactor;
+      final caretH = re.preferredLineHeight;
+      final overhang = fontSize * 0.14;
+      final p = me.globalToLocal(re.localToGlobal(endPt.point));
+      final centerY = p.dy - caretH / 2.0;
+      final isRtl = endPt.direction == TextDirection.rtl;
+
+      final rect = isRtl
+          ? Rect.fromLTRB(p.dx - overhang, centerY - lineH / 2.0, p.dx, centerY + lineH / 2.0)
+          : Rect.fromLTRB(p.dx, centerY - lineH / 2.0, p.dx + overhang, centerY + lineH / 2.0);
+
+      canvas.save();
+      canvas.clipRect(Offset.zero & size);
+      canvas.drawRect(rect, Paint()..color = selectionColor);
+      canvas.restore();
+    } catch (_) {}
+  }
+
+  @override
+  bool shouldRepaint(covariant _RuknTailOverhangPainter oldDelegate) {
+    return oldDelegate.fontSize != fontSize ||
+        oldDelegate.selectionColor != selectionColor;
+  }
+}
+
+class _RuknNativeAndroidEditor extends StatefulWidget {
+  final RuknRtlTextController controller;
+  final String variant;
+  final String fontFamily;
+  final double fontSize;
+  final Color textColor;
+  final Color hintColor;
+  final Color selectionColor;
+  final String hintText;
+
+  const _RuknNativeAndroidEditor({
+    super.key,
+    required this.controller,
+    required this.variant,
+    required this.fontFamily,
+    required this.fontSize,
+    required this.textColor,
+    required this.hintColor,
+    required this.selectionColor,
+    required this.hintText,
+  });
+
+  @override
+  State<_RuknNativeAndroidEditor> createState() =>
+      _RuknNativeAndroidEditorState();
+}
+
+class _RuknNativeAndroidEditorState extends State<_RuknNativeAndroidEditor> {
+  MethodChannel? _channel;
+  bool _syncingFromNative = false;
+  String _lastSentText = '';
+  int _lastSentBase = -1;
+  int _lastSentExtent = -1;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastSentText = widget.controller.text;
+    final sel = widget.controller.selection;
+    _lastSentBase = sel.isValid ? sel.baseOffset : _lastSentText.length;
+    _lastSentExtent = sel.isValid ? sel.extentOffset : _lastSentBase;
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    _channel?.setMethodCallHandler(null);
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant _RuknNativeAndroidEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.fontFamily != widget.fontFamily ||
+        oldWidget.fontSize != widget.fontSize ||
+        oldWidget.textColor != widget.textColor ||
+        oldWidget.hintColor != widget.hintColor ||
+        oldWidget.selectionColor != widget.selectionColor ||
+        oldWidget.variant != widget.variant) {
+      _pushStyle();
+    }
+  }
+
+  void _pushStyle() {
+    _channel?.invokeMethod('setStyle', _styleMap()).catchError((_) => null);
+  }
+
+  Map<String, dynamic> _styleMap() => {
+        'variant': widget.variant,
+        'fontFamily': widget.fontFamily,
+        'fontSize': widget.fontSize,
+        'textColor': widget.textColor.value,
+        'hintColor': widget.hintColor.value,
+        'selectionColor': widget.selectionColor.value,
+        'hintText': widget.hintText,
+      };
+
+  void _onControllerChanged() {
+    if (_syncingFromNative || _channel == null) return;
+    final val = widget.controller.value;
+    final text = val.text;
+    final base = val.selection.isValid ? val.selection.baseOffset : text.length;
+    final extent =
+        val.selection.isValid ? val.selection.extentOffset : base;
+    if (text == _lastSentText &&
+        base == _lastSentBase &&
+        extent == _lastSentExtent) {
+      return;
+    }
+    _lastSentText = text;
+    _lastSentBase = base;
+    _lastSentExtent = extent;
+    _channel!.invokeMethod('setValue', {
+      'text': text,
+      'base': base,
+      'extent': extent,
+    }).catchError((_) => null);
+  }
+
+  void _onPlatformViewCreated(int id) {
+    final ch = MethodChannel('com.rukn.app/native_editor_$id');
+    _channel = ch;
+    ch.setMethodCallHandler((call) async {
+      if (!mounted) return;
+      if (call.method == 'onChanged') {
+        final args = Map<String, dynamic>.from(call.arguments as Map);
+        final text = (args['text'] as String?) ?? '';
+        final base = ((args['base'] as int?) ?? text.length).clamp(0, text.length);
+        final extent =
+            ((args['extent'] as int?) ?? base).clamp(0, text.length);
+        _lastSentText = text;
+        _lastSentBase = base;
+        _lastSentExtent = extent;
+        _syncingFromNative = true;
+        try {
+          widget.controller.value = TextEditingValue(
+            text: text,
+            selection: TextSelection(baseOffset: base, extentOffset: extent),
+          );
+        } finally {
+          _syncingFromNative = false;
+        }
+      } else if (call.method == 'onSelection') {
+        final args = Map<String, dynamic>.from(call.arguments as Map);
+        final len = widget.controller.text.length;
+        final base = ((args['base'] as int?) ?? len).clamp(0, len);
+        final extent = ((args['extent'] as int?) ?? base).clamp(0, len);
+        if (base == _lastSentBase && extent == _lastSentExtent) return;
+        _lastSentBase = base;
+        _lastSentExtent = extent;
+        _syncingFromNative = true;
+        try {
+          widget.controller.selection =
+              TextSelection(baseOffset: base, extentOffset: extent);
+        } finally {
+          _syncingFromNative = false;
+        }
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sel = widget.controller.selection;
+    final creationParams = <String, dynamic>{
+      ..._styleMap(),
+      'text': widget.controller.text,
+      'base': sel.isValid ? sel.baseOffset : widget.controller.text.length,
+      'extent': sel.isValid ? sel.extentOffset : widget.controller.text.length,
+    };
+
+    const viewType = 'com.rukn.app/native_editor';
+    final recognizers = <Factory<OneSequenceGestureRecognizer>>{
+      Factory<EagerGestureRecognizer>(() => EagerGestureRecognizer()),
+    };
+
+    if (widget.variant == 'tlhc') {
+      return AndroidView(
+        viewType: viewType,
+        layoutDirection: TextDirection.rtl,
+        creationParams: creationParams,
+        creationParamsCodec: const StandardMessageCodec(),
+        onPlatformViewCreated: _onPlatformViewCreated,
+        gestureRecognizers: recognizers,
+      );
+    }
+
+    return PlatformViewLink(
+      viewType: viewType,
+      surfaceFactory: (context, controller) {
+        return AndroidViewSurface(
+          controller: controller as AndroidViewController,
+          gestureRecognizers: recognizers,
+          hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+        );
+      },
+      onCreatePlatformView: (params) {
+        return PlatformViewsService.initExpensiveAndroidView(
+          id: params.id,
+          viewType: viewType,
+          layoutDirection: TextDirection.rtl,
+          creationParams: creationParams,
+          creationParamsCodec: const StandardMessageCodec(),
+          onFocus: () => params.onFocusChanged(true),
+        )
+          ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+          ..addOnPlatformViewCreatedListener(_onPlatformViewCreated)
+          ..create();
+      },
     );
   }
 }
